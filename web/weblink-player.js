@@ -1,0 +1,675 @@
+function b64UrlToBytes(str) {
+  const normalized = str.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+  const bin = atob(normalized + pad);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function parsePacket(arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  if (bytes.byteLength < 48) {
+    throw new Error('Packet too small');
+  }
+  const magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+  if (magic !== 'WLNK') {
+    throw new Error('Invalid packet magic');
+  }
+  const view = new DataView(arrayBuffer);
+  const version = bytes[4];
+  if (version !== 1) {
+    throw new Error(`Unsupported packet version: ${version}`);
+  }
+  const type = bytes[5];
+  const jobId = bytes.subarray(8, 24);
+  const salt = bytes.subarray(24, 32);
+  const chunkMs = view.getUint16(32, false);
+  const preRollPackets = bytes[34];
+  const firstChunkIndex = view.getUint32(36, false);
+  const chunkCount = view.getUint32(40, false);
+  const totalChunks = view.getUint32(44, false);
+
+  const tableOffset = 48;
+  let payloadOffset = tableOffset + chunkCount * 8;
+  if (payloadOffset > bytes.byteLength) {
+    throw new Error('Truncated chunk table');
+  }
+
+  const chunks = new Map();
+  for (let i = 0; i < chunkCount; i++) {
+    const entryOffset = tableOffset + i * 8;
+    const cipherLength = view.getUint32(entryOffset, false);
+    const audioPackets = view.getUint16(entryOffset + 4, false);
+    if (payloadOffset + cipherLength > bytes.byteLength) {
+      throw new Error('Truncated chunk payload');
+    }
+    const chunkIndex = firstChunkIndex + i;
+    chunks.set(chunkIndex, {
+      chunkIndex,
+      audioPackets,
+      ciphertext: bytes.subarray(payloadOffset, payloadOffset + cipherLength)
+    });
+    payloadOffset += cipherLength;
+  }
+
+  return {
+    type,
+    jobId,
+    salt,
+    chunkMs,
+    preRollPackets,
+    firstChunkIndex,
+    chunkCount,
+    totalChunks,
+    chunks
+  };
+}
+
+function buildNonce(salt, chunkIndex) {
+  const nonce = new Uint8Array(12);
+  nonce.set(salt, 0);
+  new DataView(nonce.buffer).setUint32(8, chunkIndex, false);
+  return nonce;
+}
+
+function buildAad(jobId, salt, chunkIndex) {
+  const aad = new Uint8Array(28);
+  aad.set(jobId, 0);
+  aad.set(salt, 16);
+  new DataView(aad.buffer).setUint32(24, chunkIndex, false);
+  return aad;
+}
+
+// Ogg CRC-32 matching OggOpusOutput.java (poly 0x04c11db7, init 0, no reflection)
+function oggChecksum(page) {
+  let result = 0;
+  for (let i = 0; i < page.length; i++) {
+    result ^= (page[i] & 0xff) << 24;
+    for (let bit = 0; bit < 8; bit++) {
+      result = ((result << 1) ^ (result < 0 ? 0x04c11db7 : 0)) | 0;
+    }
+  }
+  return result >>> 0;
+}
+
+function buildOggPage(payload, flags, granule, serial, sequence) {
+  const segments = Math.floor(payload.length / 255) + 1;
+  const page = new Uint8Array(27 + segments + payload.length);
+  const view = new DataView(page.buffer);
+  page[0] = 0x4f; page[1] = 0x67; page[2] = 0x67; page[3] = 0x53; // OggS
+  page[4] = 0;
+  page[5] = flags;
+  view.setBigUint64(6, BigInt(granule), true);
+  view.setInt32(14, serial, true);
+  view.setInt32(18, sequence, true);
+  view.setInt32(22, 0, true);
+  page[26] = segments;
+  for (let i = 1; i < segments; i++) {
+    page[26 + i] = 255;
+  }
+  page[26 + segments] = payload.length % 255;
+  page.set(payload, 27 + segments);
+  view.setUint32(22, oggChecksum(page), true);
+  return page;
+}
+
+function buildOggOpusFromPackets(preRoll, audio, preRollSamples) {
+  const serial = (Math.random() * 0x7fffffff) | 0;
+  let seq = 0;
+  const pages = [];
+
+  // OpusHead (19 bytes)
+  const head = new Uint8Array(19);
+  const headView = new DataView(head.buffer);
+  head.set([0x4f, 0x70, 0x75, 0x73, 0x48, 0x65, 0x61, 0x64], 0); // OpusHead
+  head[8] = 1; // version
+  head[9] = 2; // channels
+  headView.setUint16(10, preRollSamples, true);
+  headView.setUint32(12, 48000, true);
+  headView.setUint16(16, 0, true);
+  head[18] = 0;
+  pages.push(buildOggPage(head, 2, 0, serial, seq++));
+
+  // OpusTags
+  const vendor = new TextEncoder().encode('Weblink');
+  const tags = new Uint8Array(16 + vendor.length);
+  const tagsView = new DataView(tags.buffer);
+  tags.set([0x4f, 0x70, 0x75, 0x73, 0x54, 0x61, 0x67, 0x73], 0); // OpusTags
+  tagsView.setUint32(8, vendor.length, true);
+  tags.set(vendor, 12);
+  tagsView.setUint32(12 + vendor.length, 0, true);
+  pages.push(buildOggPage(tags, 0, 0, serial, seq++));
+
+  const all = [...preRoll, ...audio];
+  let granule = 0;
+  for (let i = 0; i < all.length; i++) {
+    granule += 960;
+    const flags = i === all.length - 1 ? 4 : 0;
+    pages.push(buildOggPage(all[i], flags, granule, serial, seq++));
+  }
+
+  let totalLen = 0;
+  for (const p of pages) totalLen += p.length;
+  const out = new Uint8Array(totalLen);
+  let off = 0;
+  for (const p of pages) {
+    out.set(p, off);
+    off += p.length;
+  }
+  return out.buffer;
+}
+
+export class WeblinkPlayer {
+  #firstUrl;
+  #secondUrl;
+  #rawKeyB64;
+  #cryptoKey = null;
+  #durationMs;
+  #chunkMs;
+  #preRollPackets;
+
+  #firstPacket = null;
+  #secondPacket = null;
+  #secondPromise = null;
+  #totalChunks = 0;
+
+  #audioCtx = null;
+  #decodedCache = new Map(); // chunkIndex -> AudioBuffer (max 3: prev, current, next)
+  #decodingInFlight = new Map();
+  #useWebCodecs = null;
+
+  #playing = false;
+  #buffering = false;
+  #positionMs = 0;
+  #playAnchorCtxTime = 0;
+  #playAnchorPosMs = 0;
+  #nextScheduleCtxTime = 0;
+  #scheduledUntilChunk = -1;
+  #activeSources = new Set();
+  #timeTimer = null;
+  #playGen = 0;
+
+  #listeners = new Map();
+
+  constructor({ firstUrl, secondUrl, key, durationMs, chunkMs = 5000, preRollPackets = 3 }) {
+    this.#firstUrl = firstUrl;
+    this.#secondUrl = secondUrl;
+    this.#rawKeyB64 = key;
+    this.#durationMs = durationMs;
+    this.#chunkMs = chunkMs;
+    this.#preRollPackets = preRollPackets;
+  }
+
+  on(event, fn) {
+    if (!this.#listeners.has(event)) {
+      this.#listeners.set(event, new Set());
+    }
+    this.#listeners.get(event).add(fn);
+    return () => this.#listeners.get(event)?.delete(fn);
+  }
+
+  #emit(event, detail) {
+    const set = this.#listeners.get(event);
+    if (!set) return;
+    for (const fn of set) {
+      try {
+        fn(detail);
+      } catch (_) {
+        // ignore listener errors
+      }
+    }
+  }
+
+  get currentTimeMs() {
+    if (!this.#playing || !this.#audioCtx || this.#buffering) {
+      return this.#positionMs;
+    }
+    const elapsedMs = (this.#audioCtx.currentTime - this.#playAnchorCtxTime) * 1000;
+    return Math.min(this.#durationMs, Math.max(0, this.#playAnchorPosMs + elapsedMs));
+  }
+
+  get durationMs() {
+    return this.#durationMs;
+  }
+
+  get isPlaying() {
+    return this.#playing;
+  }
+
+  async load() {
+    const keyBytes = b64UrlToBytes(this.#rawKeyB64);
+    this.#rawKeyB64 = null;
+    try {
+      this.#cryptoKey = await crypto.subtle.importKey(
+        'raw',
+        keyBytes,
+        'AES-GCM',
+        false,
+        ['decrypt']
+      );
+    } finally {
+      keyBytes.fill(0);
+    }
+
+    if (!this.#audioCtx) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      this.#audioCtx = new AudioCtx({ sampleRate: 48000 });
+    }
+
+    if (this.#useWebCodecs === null) {
+      this.#useWebCodecs = await this.#checkWebCodecsSupport();
+    }
+
+    // Fetch FIRST and SECOND in parallel
+    const firstPromise = this.#fetchPacket(this.#firstUrl);
+    this.#secondPromise = this.#fetchPacket(this.#secondUrl)
+      .then((buf) => {
+        this.#secondPacket = parsePacket(buf);
+        if (this.#secondPacket.totalChunks > 0) {
+          this.#totalChunks = this.#secondPacket.totalChunks;
+        }
+        return this.#secondPacket;
+      })
+      .catch((err) => {
+        this.#emit('error', err);
+      });
+
+    const firstBuf = await firstPromise;
+    this.#firstPacket = parsePacket(firstBuf);
+    this.#chunkMs = this.#firstPacket.chunkMs;
+    this.#preRollPackets = this.#firstPacket.preRollPackets;
+    if (this.#firstPacket.totalChunks > 0) {
+      this.#totalChunks = this.#firstPacket.totalChunks;
+    }
+
+    // Decrypt and decode chunk 0 so playback starts immediately
+    await this.#getDecodedChunk(0);
+    this.#emit('ready', { durationMs: this.#durationMs });
+  }
+
+  async play() {
+    if (!this.#firstPacket) {
+      throw new Error('Call load() before play()');
+    }
+    if (this.#playing) return;
+
+    if (this.#audioCtx.state === 'suspended') {
+      await this.#audioCtx.resume();
+    }
+    this.#playing = true;
+    this.#startPlaybackFrom(this.#positionMs);
+  }
+
+  pause() {
+    if (!this.#playing) return;
+    this.#positionMs = this.currentTimeMs;
+    this.#playing = false;
+    this.#stopScheduledSources();
+    this.#stopTimeTimer();
+    this.#emit('timeupdate', { currentTimeMs: this.#positionMs, durationMs: this.#durationMs });
+  }
+
+  async seek(ms) {
+    const clamped = Math.max(0, Math.min(this.#durationMs, ms));
+    this.#positionMs = clamped;
+    this.#stopScheduledSources();
+    if (this.#playing) {
+      await this.#startPlaybackFrom(clamped);
+    } else {
+      this.#emit('timeupdate', { currentTimeMs: clamped, durationMs: this.#durationMs });
+    }
+  }
+
+  destroy() {
+    this.#playing = false;
+    this.#stopScheduledSources();
+    this.#stopTimeTimer();
+    this.#decodedCache.clear();
+    this.#firstPacket = null;
+    this.#secondPacket = null;
+    if (this.#audioCtx) {
+      this.#audioCtx.close().catch(() => {});
+      this.#audioCtx = null;
+    }
+  }
+
+  async #checkWebCodecsSupport() {
+    if (typeof AudioDecoder === 'undefined') return false;
+    try {
+      const res = await AudioDecoder.isConfigSupported({
+        codec: 'opus',
+        sampleRate: 48000,
+        numberOfChannels: 2
+      });
+      return Boolean(res?.supported);
+    } catch {
+      return false;
+    }
+  }
+
+  async #fetchPacket(url) {
+    while (true) {
+      const resp = await fetch(url, { credentials: 'omit' });
+      if (resp.status === 202) {
+        const retryAfter = parseInt(resp.headers.get('Retry-After') || '2', 10);
+        await new Promise((r) => setTimeout(r, Math.max(1, retryAfter) * 1000));
+        continue;
+      }
+      if (!resp.ok) {
+        throw new Error(`Packet fetch failed (${resp.status}) for ${url}`);
+      }
+      return await resp.arrayBuffer();
+    }
+  }
+
+  async #startPlaybackFrom(ms) {
+    const gen = ++this.#playGen;
+    const chunkIndex = Math.floor(ms / this.#chunkMs);
+    const offsetSec = (ms % this.#chunkMs) / 1000;
+
+    if (!this.#hasChunk(chunkIndex)) {
+      this.#setBuffering(true);
+      await this.#secondPromise;
+      if (gen !== this.#playGen || !this.#playing) return;
+      this.#setBuffering(false);
+    }
+
+    if (this.#totalChunks > 0 && chunkIndex >= this.#totalChunks) {
+      this.#handleEnded();
+      return;
+    }
+
+    let buffer;
+    try {
+      buffer = await this.#getDecodedChunk(chunkIndex);
+    } catch (err) {
+      this.#emit('error', err);
+      this.pause();
+      return;
+    }
+
+    if (gen !== this.#playGen || !this.#playing) return;
+    if (!buffer) {
+      this.#handleEnded();
+      return;
+    }
+
+    const now = this.#audioCtx.currentTime;
+    this.#playAnchorCtxTime = now;
+    this.#playAnchorPosMs = ms;
+    this.#nextScheduleCtxTime = now;
+    this.#scheduledUntilChunk = chunkIndex - 1;
+
+    this.#scheduleChunk(chunkIndex, buffer, offsetSec, gen);
+    this.#evictDistantChunks(chunkIndex);
+    this.#startTimeTimer();
+
+    // Pre-decode next chunk
+    this.#pumpNextChunks(chunkIndex + 1, gen);
+  }
+
+  #scheduleChunk(chunkIndex, buffer, offsetSec, gen) {
+    if (gen !== this.#playGen || !this.#playing) return;
+    if (offsetSec >= buffer.duration) {
+      this.#pumpNextChunks(chunkIndex + 1, gen);
+      return;
+    }
+
+    const src = this.#audioCtx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(this.#audioCtx.destination);
+
+    const startTime = Math.max(this.#audioCtx.currentTime, this.#nextScheduleCtxTime);
+    const playDuration = buffer.duration - offsetSec;
+    src.start(startTime, offsetSec);
+    this.#nextScheduleCtxTime = startTime + playDuration;
+    this.#scheduledUntilChunk = chunkIndex;
+    this.#activeSources.add(src);
+
+    src.onended = () => {
+      this.#activeSources.delete(src);
+      if (gen !== this.#playGen || !this.#playing) return;
+
+      this.#evictDistantChunks(chunkIndex + 1);
+      const nextIdx = chunkIndex + 1;
+      if (this.#totalChunks > 0 && nextIdx >= this.#totalChunks && this.#activeSources.size === 0) {
+        this.#handleEnded();
+      } else {
+        this.#pumpNextChunks(this.#scheduledUntilChunk + 1, gen);
+      }
+    };
+  }
+
+  async #pumpNextChunks(startIndex, gen) {
+    if (gen !== this.#playGen || !this.#playing) return;
+    // Keep at most current + next scheduled/decoded
+    if (this.#scheduledUntilChunk >= startIndex) return;
+    if (this.#totalChunks > 0 && startIndex >= this.#totalChunks) return;
+
+    if (!this.#hasChunk(startIndex)) {
+      if (this.#secondPacket) return; // truly at end
+      this.#setBuffering(true);
+      await this.#secondPromise;
+      if (gen !== this.#playGen || !this.#playing) return;
+      this.#setBuffering(false);
+    }
+
+    try {
+      const buf = await this.#getDecodedChunk(startIndex);
+      if (gen !== this.#playGen || !this.#playing || !buf) return;
+      if (this.#scheduledUntilChunk < startIndex) {
+        this.#scheduleChunk(startIndex, buf, 0, gen);
+      }
+    } catch (err) {
+      this.#emit('error', err);
+    }
+  }
+
+  #hasChunk(chunkIndex) {
+    if (this.#firstPacket?.chunks.has(chunkIndex)) return true;
+    if (this.#secondPacket?.chunks.has(chunkIndex)) return true;
+    return false;
+  }
+
+  #findChunkEntry(chunkIndex) {
+    if (this.#firstPacket?.chunks.has(chunkIndex)) {
+      return { packet: this.#firstPacket, chunk: this.#firstPacket.chunks.get(chunkIndex) };
+    }
+    if (this.#secondPacket?.chunks.has(chunkIndex)) {
+      return { packet: this.#secondPacket, chunk: this.#secondPacket.chunks.get(chunkIndex) };
+    }
+    return null;
+  }
+
+  async #getDecodedChunk(chunkIndex) {
+    if (this.#decodedCache.has(chunkIndex)) {
+      return this.#decodedCache.get(chunkIndex);
+    }
+    if (this.#decodingInFlight.has(chunkIndex)) {
+      return this.#decodingInFlight.get(chunkIndex);
+    }
+
+    const entry = this.#findChunkEntry(chunkIndex);
+    if (!entry) return null;
+
+    const promise = this.#decryptAndDecode(entry.packet, entry.chunk)
+      .then((audioBuffer) => {
+        this.#decodedCache.set(chunkIndex, audioBuffer);
+        this.#evictDistantChunks(chunkIndex);
+        return audioBuffer;
+      })
+      .finally(() => {
+        this.#decodingInFlight.delete(chunkIndex);
+      });
+
+    this.#decodingInFlight.set(chunkIndex, promise);
+    return promise;
+  }
+
+  async #decryptAndDecode(packet, chunk) {
+    const nonce = buildNonce(packet.salt, chunk.chunkIndex);
+    const aad = buildAad(packet.jobId, packet.salt, chunk.chunkIndex);
+
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: nonce, additionalData: aad, tagLength: 128 },
+      this.#cryptoKey,
+      chunk.ciphertext
+    );
+
+    const view = new DataView(plainBuf);
+    const preRollCount = view.getUint16(0, false);
+    const audioPacketCount = view.getUint16(2, false);
+    let off = 4;
+    const preRoll = [];
+    const audio = [];
+    for (let i = 0; i < preRollCount + audioPacketCount; i++) {
+      const len = view.getUint16(off, false);
+      off += 2;
+      const pkt = new Uint8Array(plainBuf, off, len);
+      off += len;
+      if (i < preRollCount) preRoll.push(pkt);
+      else audio.push(pkt);
+    }
+
+    if (this.#useWebCodecs) {
+      try {
+        return await this.#decodeWithWebCodecs(preRoll, audio, preRollCount * 960);
+      } catch {
+        // Fallback to Ogg + decodeAudioData if WebCodecs fails
+        this.#useWebCodecs = false;
+      }
+    }
+
+    const oggBuf = buildOggOpusFromPackets(preRoll, audio, preRollCount * 960);
+    return await this.#audioCtx.decodeAudioData(oggBuf);
+  }
+
+  async #decodeWithWebCodecs(preRoll, audio, preRollSamples) {
+    const decodedFrames = [];
+    let totalFrames = 0;
+
+    const decoder = new AudioDecoder({
+      output: (audioData) => {
+        decodedFrames.push(audioData);
+        totalFrames += audioData.numberOfFrames;
+      },
+      error: (err) => {
+        throw err;
+      }
+    });
+
+    decoder.configure({
+      codec: 'opus',
+      sampleRate: 48000,
+      numberOfChannels: 2
+    });
+
+    const all = [...preRoll, ...audio];
+    for (let i = 0; i < all.length; i++) {
+      decoder.decode(
+        new EncodedAudioChunk({
+          type: 'key',
+          timestamp: i * 20_000,
+          data: all[i]
+        })
+      );
+    }
+    await decoder.flush();
+    decoder.close();
+
+    const keepFrames = Math.max(0, totalFrames - preRollSamples);
+    const audioBuffer = this.#audioCtx.createBuffer(2, keepFrames, 48000);
+    const left = audioBuffer.getChannelData(0);
+    const right = audioBuffer.getChannelData(1);
+
+    let frameCursor = 0;
+    let outCursor = 0;
+
+    for (const frame of decodedFrames) {
+      const count = frame.numberOfFrames;
+      const isPlanar = frame.format?.endsWith('-planar');
+      const tmpL = new Float32Array(count);
+      const tmpR = new Float32Array(count);
+
+      if (isPlanar) {
+        frame.copyTo(tmpL, { planeIndex: 0, format: 'f32-planar' });
+        frame.copyTo(tmpR, { planeIndex: 1, format: 'f32-planar' });
+      } else {
+        const interleaved = new Float32Array(count * 2);
+        frame.copyTo(interleaved, { planeIndex: 0, format: 'f32' });
+        for (let i = 0; i < count; i++) {
+          tmpL[i] = interleaved[i * 2];
+          tmpR[i] = interleaved[i * 2 + 1];
+        }
+      }
+      frame.close();
+
+      for (let i = 0; i < count; i++) {
+        if (frameCursor >= preRollSamples && outCursor < keepFrames) {
+          left[outCursor] = tmpL[i];
+          right[outCursor] = tmpR[i];
+          outCursor++;
+        }
+        frameCursor++;
+      }
+    }
+
+    return audioBuffer;
+  }
+
+  #evictDistantChunks(centerChunk) {
+    for (const key of this.#decodedCache.keys()) {
+      if (key < centerChunk - 1 || key > centerChunk + 1) {
+        this.#decodedCache.delete(key);
+      }
+    }
+  }
+
+  #stopScheduledSources() {
+    this.#playGen++;
+    for (const src of this.#activeSources) {
+      try {
+        src.onended = null;
+        src.stop();
+        src.disconnect();
+      } catch {
+        // already stopped
+      }
+    }
+    this.#activeSources.clear();
+  }
+
+  #setBuffering(state) {
+    if (this.#buffering === state) return;
+    this.#buffering = state;
+    this.#emit('buffering', { buffering: state });
+  }
+
+  #startTimeTimer() {
+    this.#stopTimeTimer();
+    this.#timeTimer = setInterval(() => {
+      if (!this.#playing) return;
+      const t = this.currentTimeMs;
+      this.#positionMs = t;
+      this.#emit('timeupdate', { currentTimeMs: t, durationMs: this.#durationMs });
+    }, 100);
+  }
+
+  #stopTimeTimer() {
+    if (this.#timeTimer !== null) {
+      clearInterval(this.#timeTimer);
+      this.#timeTimer = null;
+    }
+  }
+
+  #handleEnded() {
+    this.#playing = false;
+    this.#positionMs = this.#durationMs;
+    this.#stopTimeTimer();
+    this.#emit('timeupdate', { currentTimeMs: this.#durationMs, durationMs: this.#durationMs });
+    this.#emit('ended', {});
+  }
+}

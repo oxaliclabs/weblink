@@ -10,12 +10,9 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.concurrent.Semaphore;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -23,16 +20,15 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 public final class WebAudioController {
-    private static final long MAX_TRACK_MS = Duration.ofMinutes(15).toMillis();
     private static final long FRAME_TIMEOUT_NS = Duration.ofSeconds(12).toNanos();
     private static final long PACKET_INTERVAL_NS = Duration.ofMillis(20).toNanos();
     private final Semaphore streams = new Semaphore(4);
     private final AudioPlayerManager manager;
-    private final byte[] authorization;
+    private final WeblinkAuth auth;
 
-    public WebAudioController(AudioPlayerManager manager, @Value("${lavalink.server.password}") String password) {
+    public WebAudioController(AudioPlayerManager manager, WeblinkAuth auth) {
         this.manager = manager;
-        this.authorization = password.getBytes(StandardCharsets.UTF_8);
+        this.auth = auth;
     }
 
     @GetMapping("/v4/weblink/audio")
@@ -42,7 +38,7 @@ public final class WebAudioController {
         HttpServletRequest request,
         HttpServletResponse response
     ) throws IOException {
-        if (authorization.length == 0 || !MessageDigest.isEqual(authorization, key.getBytes(StandardCharsets.UTF_8))) {
+        if (!auth.isAuthorized(key)) {
             response.sendError(401, "Invalid authorization");
             return;
         }
@@ -61,10 +57,8 @@ public final class WebAudioController {
 
         try {
             AudioTrack track = decodeTrack(encoded);
-            if (track == null || track.getSourceManager() == null
-                || !"jiosaavn".equalsIgnoreCase(track.getSourceManager().getSourceName())
-                || track.getInfo().isStream || track.getDuration() <= 0 || track.getDuration() > MAX_TRACK_MS) {
-                response.sendError(422, "Expected a finite JioSaavn track");
+            if (track == null) {
+                response.sendError(422, "Unable to decode track");
                 return;
             }
 
@@ -107,14 +101,13 @@ public final class WebAudioController {
         OggOpusOutput stream = new OggOpusOutput(response.getOutputStream());
 
         long nextPacket = System.nanoTime();
-        long stopAt = nextPacket + Duration.ofMillis(MAX_TRACK_MS).toNanos();
         do {
             stream.writePacket(frame.getData());
             nextPacket = Math.max(nextPacket + PACKET_INTERVAL_NS, System.nanoTime());
             long wait = nextPacket - System.nanoTime();
             if (wait > 0) Thread.sleep(Duration.ofNanos(wait));
             frame = awaitFrame(player);
-        } while (frame != null && System.nanoTime() < stopAt);
+        } while (frame != null);
         stream.finish();
     }
 

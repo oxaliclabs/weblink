@@ -1,0 +1,112 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WEB_DIR = path.resolve(__dirname, '../../web');
+
+const PORT = Number(process.env.PORT || 3000);
+const LAVALINK_URL = (process.env.LAVALINK_URL || 'http://127.0.0.1:2333').replace(/\/+$/, '');
+const LAVALINK_PASSWORD = process.env.LAVALINK_PASSWORD || 'youshallnotpass';
+const WEBLINK_PUBLIC_URL = (process.env.WEBLINK_PUBLIC_URL || LAVALINK_URL).replace(/\/+$/, '');
+const KEY_TTL_MS = 120_000;
+
+const app = express();
+app.use(express.json({ limit: '64kb' }));
+app.use(express.static(WEB_DIR));
+
+// In-memory session store: sessionId -> { key, expiresAt }
+const sessions = new Map();
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, entry] of sessions.entries()) {
+    if (now > entry.expiresAt) {
+      sessions.delete(id);
+    }
+  }
+}, 30_000).unref();
+
+// Basic sliding-window rate limiter per IP
+const rateBuckets = new Map();
+function rateLimit(maxRequests = 30, windowMs = 60_000) {
+  return (req, res, next) => {
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const bucket = rateBuckets.get(ip) || [];
+    const recent = bucket.filter((ts) => now - ts < windowMs);
+    if (recent.length >= maxRequests) {
+      res.status(429).json({ error: 'Too many requests' });
+      return;
+    }
+    recent.push(now);
+    rateBuckets.set(ip, recent);
+    next();
+  };
+}
+
+app.post('/api/session', rateLimit(30, 60_000), async (req, res) => {
+  const track = req.body?.track;
+  if (typeof track !== 'string' || track.trim().length === 0) {
+    res.status(400).json({ error: 'track is required' });
+    return;
+  }
+
+  const keyB64 = crypto.randomBytes(32).toString('base64url');
+  const sessionId = crypto.randomBytes(16).toString('base64url');
+
+  try {
+    const prepRes = await fetch(`${LAVALINK_URL}/v4/weblink/prepare`, {
+      method: 'POST',
+      headers: {
+        Authorization: LAVALINK_PASSWORD,
+        'X-Weblink-Key': keyB64,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ encodedTrack: track.trim() })
+    });
+
+    const data = await prepRes.json().catch(() => ({}));
+    if (!prepRes.ok) {
+      res.status(prepRes.status).json({ error: data.error || 'Weblink prepare failed' });
+      return;
+    }
+
+    sessions.set(sessionId, {
+      key: keyB64,
+      expiresAt: Date.now() + KEY_TTL_MS
+    });
+
+    res.json({
+      sessionId,
+      firstUrl: new URL(data.firstUrl, WEBLINK_PUBLIC_URL).toString(),
+      secondUrl: new URL(data.secondUrl, WEBLINK_PUBLIC_URL).toString(),
+      durationMs: data.durationMs,
+      chunkMs: data.chunkMs,
+      preRollPackets: data.preRollPackets
+    });
+  } catch (err) {
+    res.status(502).json({ error: 'Failed to contact Lavalink' });
+  }
+});
+
+app.get('/api/session/:id/key', rateLimit(60, 60_000), (req, res) => {
+  // TODO: your auth here (verify the user's session/cookie/JWT before releasing the key)
+
+  const entry = sessions.get(req.params.id);
+  if (!entry || Date.now() > entry.expiresAt) {
+    sessions.delete(req.params.id);
+    res.status(404).json({ error: 'Session not found or expired' });
+    return;
+  }
+
+  // One-time key release
+  sessions.delete(req.params.id);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ key: entry.key });
+});
+
+app.listen(PORT, () => {
+  console.log(`Weblink example backend listening on http://127.0.0.1:${PORT}`);
+  console.log(`Demo page: http://127.0.0.1:${PORT}/demo.html`);
+});

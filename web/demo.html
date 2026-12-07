@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Weblink v2 Demo Player</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      max-width: 640px;
+      margin: 3rem auto;
+      padding: 0 1rem;
+      background: #0f1115;
+      color: #e6e8ee;
+    }
+    h1 { font-size: 1.4rem; margin-bottom: 1rem; }
+    .card {
+      background: #181c24;
+      border: 1px solid #2a303c;
+      border-radius: 10px;
+      padding: 1.25rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+    }
+    label { font-size: 0.85rem; color: #9aa4b2; }
+    input[type="text"] {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 0.6rem 0.75rem;
+      border-radius: 6px;
+      border: 1px solid #303746;
+      background: #0f1115;
+      color: #e6e8ee;
+      font-family: monospace;
+    }
+    .row { display: flex; align-items: center; gap: 0.75rem; }
+    button {
+      padding: 0.55rem 1rem;
+      border-radius: 6px;
+      border: none;
+      background: #3b82f6;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    input[type="range"] { flex: 1; }
+    .status { font-size: 0.85rem; color: #9aa4b2; }
+    .time { font-variant-numeric: tabular-nums; font-size: 0.9rem; min-width: 105px; text-align: right; }
+  </style>
+</head>
+<body>
+  <h1>Weblink v2 — Encrypted Audio Demo</h1>
+  <div class="card">
+    <div>
+      <label for="trackInput">Encoded Lavalink Track (base64)</label>
+      <input id="trackInput" type="text" placeholder="Paste base64 encodedTrack here..." />
+    </div>
+    <div class="row">
+      <button id="loadBtn">Load Track</button>
+      <button id="playBtn" disabled>Play</button>
+      <span id="status" class="status">Idle</span>
+    </div>
+    <div class="row">
+      <input id="seekBar" type="range" min="0" max="100" value="0" disabled />
+      <span id="timeDisplay" class="time">0:00 / 0:00</span>
+    </div>
+  </div>
+
+  <script type="module">
+    import { WeblinkPlayer } from './weblink-player.js';
+
+    const trackInput = document.getElementById('trackInput');
+    const loadBtn = document.getElementById('loadBtn');
+    const playBtn = document.getElementById('playBtn');
+    const seekBar = document.getElementById('seekBar');
+    const timeDisplay = document.getElementById('timeDisplay');
+    const statusEl = document.getElementById('status');
+
+    let player = null;
+    let isSeeking = false;
+
+    function fmt(ms) {
+      const totalSec = Math.floor((ms || 0) / 1000);
+      const m = Math.floor(totalSec / 60);
+      const s = totalSec % 60;
+      return `${m}:${String(s).padStart(2, '0')}`;
+    }
+
+    loadBtn.addEventListener('click', async () => {
+      const track = trackInput.value.trim();
+      if (!track) return;
+
+      if (player) {
+        player.destroy();
+        player = null;
+      }
+
+      playBtn.disabled = true;
+      seekBar.disabled = true;
+      statusEl.textContent = 'Preparing session...';
+
+      try {
+        const sessionRes = await fetch('/api/session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ track })
+        });
+        if (!sessionRes.ok) {
+          throw new Error(`Session error (${sessionRes.status})`);
+        }
+        const session = await sessionRes.json();
+
+        const keyRes = await fetch(`/api/session/${encodeURIComponent(session.sessionId)}/key`);
+        if (!keyRes.ok) {
+          throw new Error(`Key fetch error (${keyRes.status})`);
+        }
+        const { key } = await keyRes.json();
+
+        player = new WeblinkPlayer({
+          firstUrl: session.firstUrl,
+          secondUrl: session.secondUrl,
+          key,
+          durationMs: session.durationMs,
+          chunkMs: session.chunkMs,
+          preRollPackets: session.preRollPackets
+        });
+
+        player.on('ready', () => {
+          statusEl.textContent = 'Ready';
+          playBtn.disabled = false;
+          seekBar.disabled = false;
+          seekBar.max = String(session.durationMs);
+          timeDisplay.textContent = `0:00 / ${fmt(session.durationMs)}`;
+        });
+
+        player.on('buffering', ({ buffering }) => {
+          statusEl.textContent = buffering ? 'Buffering...' : (player.isPlaying ? 'Playing' : 'Paused');
+        });
+
+        player.on('timeupdate', ({ currentTimeMs, durationMs }) => {
+          if (!isSeeking) {
+            seekBar.value = String(Math.floor(currentTimeMs));
+          }
+          timeDisplay.textContent = `${fmt(currentTimeMs)} / ${fmt(durationMs)}`;
+        });
+
+        player.on('ended', () => {
+          playBtn.textContent = 'Play';
+          statusEl.textContent = 'Ended';
+        });
+
+        player.on('error', (err) => {
+          statusEl.textContent = `Error: ${err.message || err}`;
+        });
+
+        statusEl.textContent = 'Loading FIRST packet...';
+        await player.load();
+      } catch (err) {
+        statusEl.textContent = `Error: ${err.message || err}`;
+      }
+    });
+
+    playBtn.addEventListener('click', async () => {
+      if (!player) return;
+      if (player.isPlaying) {
+        player.pause();
+        playBtn.textContent = 'Play';
+        statusEl.textContent = 'Paused';
+      } else {
+        await player.play();
+        playBtn.textContent = 'Pause';
+        statusEl.textContent = 'Playing';
+      }
+    });
+
+    seekBar.addEventListener('input', () => {
+      isSeeking = true;
+      if (player) {
+        timeDisplay.textContent = `${fmt(Number(seekBar.value))} / ${fmt(player.durationMs)}`;
+      }
+    });
+
+    seekBar.addEventListener('change', async () => {
+      isSeeking = false;
+      if (player) {
+        await player.seek(Number(seekBar.value));
+      }
+    });
+  </script>
+</body>
+</html>
