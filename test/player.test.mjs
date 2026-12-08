@@ -352,7 +352,7 @@ test('10-chunk track never decodes or schedules more than 3 active sources and 4
   }
 });
 
-test('progressive segment delivery plays FIRST and segment 0 while segment 1 is still pending', async () => {
+test('progressive playback continues after segment request and response failures', { timeout: 3000 }, async () => {
   const keyBytes = webcrypto.getRandomValues(new Uint8Array(32));
   const keyB64 = Buffer.from(keyBytes).toString('base64url');
   const cryptoKey = await webcrypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
@@ -374,6 +374,9 @@ test('progressive segment delivery plays FIRST and segment 0 while segment 1 is 
 
   let releaseSeg1;
   const seg1Gate = new Promise((r) => { releaseSeg1 = r; });
+  let segmentAttempts = 0;
+  let finishSeg1;
+  const seg1Downloaded = new Promise((resolve) => { finishSeg1 = resolve; });
 
   globalThis.fetch = async (url) => {
     if (url.endsWith('/first')) {
@@ -384,7 +387,18 @@ test('progressive segment delivery plays FIRST and segment 0 while segment 1 is 
     }
     if (url.endsWith('/segments/1')) {
       await seg1Gate;
-      return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => seg1Buf };
+      segmentAttempts++;
+      if (segmentAttempts === 1) throw new TypeError('Network connection lost');
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        arrayBuffer: async () => {
+          if (segmentAttempts === 2) throw new TypeError('Response stream interrupted');
+          finishSeg1();
+          return seg1Buf;
+        }
+      };
     }
     return { ok: false, status: 404, headers: new Headers() };
   };
@@ -416,7 +430,8 @@ test('progressive segment delivery plays FIRST and segment 0 while segment 1 is 
 
     // Release segment 1 and finish remaining chunks
     releaseSeg1();
-    await new Promise((r) => setTimeout(r, 20));
+    await seg1Downloaded;
+    assert.equal(segmentAttempts, 3);
     for (let i = 0; i < 4; i++) {
       ctxInstance.advance(5.0);
       await new Promise((r) => setTimeout(r, 15));
@@ -513,6 +528,7 @@ test('404 on expired segment emits error and never emits ended', async () => {
     }
   };
 
+  let expiredRequests = 0;
   globalThis.fetch = async (url) => {
     if (url.endsWith('/first')) {
       return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => firstBuf };
@@ -520,6 +536,7 @@ test('404 on expired segment emits error and never emits ended', async () => {
     if (url.endsWith('/segments/0')) {
       return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => seg0Buf };
     }
+    expiredRequests++;
     return { ok: false, status: 404, headers: new Headers() };
   };
 
@@ -549,6 +566,7 @@ test('404 on expired segment emits error and never emits ended', async () => {
     }
 
     assert.ok(errors >= 1, '404 expired job must emit error');
+    assert.equal(expiredRequests, 1);
     assert.equal(ended, 0, '404 expired job must NOT emit ended');
   } finally {
     player.destroy();

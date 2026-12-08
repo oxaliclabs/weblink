@@ -421,8 +421,21 @@ export class WeblinkPlayer {
     const url = this.#segmentUrlTemplate.replace('{index}', String(segIndex));
     const p = (async () => {
       try {
+        let retries = 0;
         while (true) {
-          const resp = await fetch(url, { credentials: 'omit' });
+          let resp;
+          let buf;
+          try {
+            resp = await fetch(url, { credentials: 'omit' });
+            if (resp.ok && resp.status !== 202 && resp.status !== 204) {
+              buf = await resp.arrayBuffer();
+            }
+          } catch (err) {
+            if (retries >= 2 || err?.name === 'AbortError') throw err;
+            retries++;
+            await new Promise((resolve) => setTimeout(resolve, 200 * retries));
+            continue;
+          }
           if (resp.status === 202) {
             const retryAfter = parseInt(resp.headers.get('Retry-After') || '1', 10);
             await new Promise((r) => setTimeout(r, Math.max(1, retryAfter) * 1000));
@@ -441,7 +454,6 @@ export class WeblinkPlayer {
             this.#totalChunks = hdrTotal;
             return null;
           }
-          const buf = await resp.arrayBuffer();
           const pkt = parsePacket(buf);
           this.#segmentPackets.set(segIndex, pkt);
           for (const [cIdx, chunk] of pkt.chunks.entries()) {
