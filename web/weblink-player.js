@@ -393,7 +393,10 @@ export class WeblinkPlayer {
     let index = 0;
     while (!this.#allSegmentsDone && !this.#secondError) {
       const pkt = await this.#ensureSegment(index);
-      if (!pkt) break;
+      if (!pkt || (this.#totalChunks > 0 && pkt.firstChunkIndex + pkt.chunkCount >= this.#totalChunks)) {
+        this.#allSegmentsDone = !this.#secondError;
+        break;
+      }
       index++;
     }
   }
@@ -426,11 +429,17 @@ export class WeblinkPlayer {
             continue;
           }
           if (resp.status === 404) {
-            this.#allSegmentsDone = true;
-            return null;
+            throw new Error(`Job expired or not found (404) for ${url}`);
           }
           if (!resp.ok) {
             throw new Error(`Segment fetch failed (${resp.status}) for ${url}`);
+          }
+          const hdrTotal = Number(resp.headers.get('X-Weblink-Total-Chunks') || '0');
+          const hasTotal = Number.isSafeInteger(hdrTotal) && hdrTotal > 0;
+          if (resp.status === 204) {
+            if (!hasTotal) throw new Error(`Missing or invalid chunk count for ${url}`);
+            this.#totalChunks = hdrTotal;
+            return null;
           }
           const buf = await resp.arrayBuffer();
           const pkt = parsePacket(buf);
@@ -440,7 +449,8 @@ export class WeblinkPlayer {
           }
           if (pkt.totalChunks > 0) {
             this.#totalChunks = pkt.totalChunks;
-            this.#allSegmentsDone = true;
+          } else if (hasTotal) {
+            this.#totalChunks = hdrTotal;
           }
           return pkt;
         }
@@ -638,7 +648,13 @@ export class WeblinkPlayer {
 
     try {
       const buf = await this.#getDecodedChunk(startIndex);
-      if (gen !== this.#playGen || !this.#playing || !buf) return;
+      if (gen !== this.#playGen || !this.#playing) return;
+      if (!buf) {
+        if (this.#totalChunks > 0 && startIndex >= this.#totalChunks && this.#activeSources.size === 0) {
+          this.#handleEnded();
+        }
+        return;
+      }
       if (this.#scheduledUntilChunk < startIndex) {
         this.#scheduleChunk(startIndex, buf, 0, gen);
       }

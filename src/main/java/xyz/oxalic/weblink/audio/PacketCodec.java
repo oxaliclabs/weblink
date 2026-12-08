@@ -16,6 +16,7 @@ final class PacketCodec {
     static final byte TYPE_FIRST = 1;
     static final byte TYPE_SECOND = 2;
     static final int HEADER_SIZE = 48;
+    static final int CHUNK_COUNT_OFFSET = 40;
     static final int CHUNK_ENTRY_SIZE = 8;
     static final int KEY_BYTES = 32;
     static final int JOB_ID_BYTES = 16;

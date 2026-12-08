@@ -72,6 +72,7 @@ public final class RoundtripGen {
         byte[] secondPacket = PacketCodec.buildPacket(
             PacketCodec.TYPE_SECOND, jobId, salt, chunkMs, preRollPackets, 2, chunkIndex, secondChunks
         );
+        verifySecondAssembly(jobId, salt, keySpec, chunkMs, preRollPackets);
 
         Files.write(outDir.resolve("first.wlnk"), firstPacket);
         Files.write(outDir.resolve("second.wlnk"), secondPacket);
@@ -96,6 +97,33 @@ public final class RoundtripGen {
         );
         Files.writeString(outDir.resolve("meta.json"), meta, StandardCharsets.UTF_8);
         System.out.println("RoundtripGen wrote test vectors to " + outDir);
+    }
+
+    private static void verifySecondAssembly(
+        byte[] jobId, byte[] salt, SecretKeySpec key, int chunkMs, int preRollPackets
+    ) throws Exception {
+        PrepareJob job = new PrepareJob("assembly", jobId, salt, 20000, 10000, chunkMs, chunkMs, preRollPackets, 60);
+        List<PacketCodec.EncryptedChunk> chunks = List.of(
+            PacketCodec.encryptChunk(key, jobId, salt, 2, List.of(), List.of(new byte[] {1})),
+            PacketCodec.encryptChunk(key, jobId, salt, 3, List.of(), List.of(new byte[] {2, 3}))
+        );
+        for (int i = 0; i < chunks.size(); i++) {
+            job.segments.add(PacketCodec.buildPacket(
+                PacketCodec.TYPE_SECOND, jobId, salt, chunkMs, preRollPackets, 2 + i, 0, List.of(chunks.get(i))
+            ));
+        }
+        if (job.buildSecondPacket() != null) {
+            throw new AssertionError("SECOND became available before encoding completed");
+        }
+        job.totalChunks = 4;
+        job.state = PrepareJob.State.DONE;
+        long storedBytes = job.getBytesStored();
+        byte[] expected = PacketCodec.buildPacket(
+            PacketCodec.TYPE_SECOND, jobId, salt, chunkMs, preRollPackets, 2, 4, chunks
+        );
+        if (!java.util.Arrays.equals(expected, job.buildSecondPacket()) || job.getBytesStored() != storedBytes) {
+            throw new AssertionError("On-demand SECOND must match the original format without adding stored bytes");
+        }
     }
 
     private static void runPushSecurityChecks() throws Exception {

@@ -24,9 +24,10 @@ This document defines the `WLNK` binary container format and cryptographic schem
 
 ## 2. Packet Container (`WLNK`)
 
-Each prepared track produces two packets:
+Each prepared track exposes the following packets:
 - **FIRST (`type = 1`):** Contains chunks `0 .. (firstMs / chunkMs) - 1`.
-- **SECOND (`type = 2`):** Contains all remaining chunks. If the track is shorter than `firstMs`, `SECOND` is still valid with `chunkCount = 0`.
+- **SECOND (`type = 2`):** Contains all remaining chunks. Weblink assembles it for a `/second` request or a push delivery. If the track is shorter than `firstMs`, `SECOND` is still valid with `chunkCount = 0`.
+- **Progressive segments (`type = 2`):** Each packet contains a consecutive subset of the chunks after FIRST. When encoding is complete, segment responses include `X-Weblink-Total-Chunks` with the count across FIRST and all segments. A segment index beyond the end of a completed job returns `204 No Content` with that header. A missing, expired, or evicted job returns `404 Not Found`. A segment still being encoded returns `202 Accepted` with `Retry-After`.
 
 ### Header (48 bytes)
 

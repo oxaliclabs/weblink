@@ -182,7 +182,11 @@ public final class PrepareController {
             response.sendError(502, "Job failed");
             return;
         }
-        byte[] packet = job.secondPacket;
+        byte[] packet = job.buildSecondPacket();
+        if (jobStore.getJob(jobId) != job) {
+            response.sendError(404, "Job not found");
+            return;
+        }
         if (packet == null) {
             response.setHeader("Retry-After", "2");
             response.setStatus(202);
@@ -201,26 +205,41 @@ public final class PrepareController {
     ) throws IOException, InterruptedException {
         applyCors(request, response);
         PrepareJob job = jobStore.getJob(jobId);
-        if (job == null || index < 0) {
-            response.sendError(404, "Job or segment not found");
+        if (job == null) {
+            response.sendError(404, "Job not found");
+            return;
+        }
+        if (index < 0) {
+            response.sendError(400, "Segment index must be nonnegative");
             return;
         }
         job.touch();
         byte[] packet = job.awaitSegment(index, PREPARE_WAIT_MS);
-        if (job.state == PrepareJob.State.FAILED) {
+        PrepareJob.State state = job.state;
+        if (packet == null && state == PrepareJob.State.DONE) {
+            packet = job.getSegment(index);
+        }
+        if (jobStore.getJob(jobId) != job) {
+            response.sendError(404, "Job not found");
+            return;
+        }
+        if (state == PrepareJob.State.FAILED) {
             response.sendError(502, "Job failed");
             return;
         }
+        if (state == PrepareJob.State.DONE) {
+            response.setHeader("X-Weblink-Total-Chunks", String.valueOf(job.totalChunks));
+        }
         if (packet == null) {
-            if (job.state == PrepareJob.State.DONE) {
-                response.sendError(404, "Segment out of range");
+            if (state == PrepareJob.State.DONE) {
+                response.setStatus(204);
                 return;
             }
             response.setHeader("Retry-After", "1");
             response.setStatus(202);
             return;
         }
-        if (job.state == PrepareJob.State.DONE && index == job.segments.size() - 1) {
+        if (state == PrepareJob.State.DONE && index == job.segments.size() - 1) {
             job.markDownloaded();
         }
         writePacketResponse(packet, job.getRemainingTtlSeconds(), request, response);
@@ -269,6 +288,7 @@ public final class PrepareController {
         String origin = request.getHeader("Origin");
         if (origin != null && config.getAllowedOrigins().contains(origin)) {
             response.setHeader("Access-Control-Allow-Origin", origin);
+            response.setHeader("Access-Control-Expose-Headers", "X-Weblink-Total-Chunks, Retry-After");
             response.setHeader("Vary", "Origin");
         }
     }

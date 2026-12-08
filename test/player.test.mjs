@@ -426,3 +426,131 @@ test('progressive segment delivery plays FIRST and segment 0 while segment 1 is 
     player.destroy();
   }
 });
+
+for (const totalStatus of [200, 204]) {
+  test(`exact-multiple segments end when the total arrives on HTTP ${totalStatus}`, async () => {
+    const keyBytes = webcrypto.getRandomValues(new Uint8Array(32));
+    const keyB64 = Buffer.from(keyBytes).toString('base64url');
+    const cryptoKey = await webcrypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
+    const jobId = webcrypto.getRandomValues(new Uint8Array(16));
+    const salt = webcrypto.getRandomValues(new Uint8Array(8));
+    const firstBuf = await makeEncryptedPacket(cryptoKey, jobId, salt, 1, 0, 2, 0);
+    const seg0Buf = await makeEncryptedPacket(cryptoKey, jobId, salt, 2, 2, 3, 0);
+    const seg1Buf = await makeEncryptedPacket(cryptoKey, jobId, salt, 2, 5, 3, 0);
+    const FakeAudioContext = createFakeAudioContextClass();
+    let ctxInstance;
+    globalThis.AudioContext = class extends FakeAudioContext {
+      constructor() {
+        super();
+        ctxInstance = this;
+      }
+    };
+    let endProbes = 0;
+    globalThis.fetch = async (url) => {
+      if (url.endsWith('/first')) {
+        return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => firstBuf };
+      }
+      if (url.endsWith('/segments/0')) {
+        return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => seg0Buf };
+      }
+      if (url.endsWith('/segments/1')) {
+        const headers = new Headers(totalStatus === 200 ? { 'X-Weblink-Total-Chunks': '8' } : {});
+        return { ok: true, status: 200, headers, arrayBuffer: async () => seg1Buf };
+      }
+      if (url.endsWith('/segments/2')) {
+        endProbes++;
+        return { ok: true, status: 204, headers: new Headers({ 'X-Weblink-Total-Chunks': '8' }) };
+      }
+      return { ok: false, status: 404, headers: new Headers() };
+    };
+    const player = new WeblinkPlayer({
+      firstUrl: 'https://example.test/first',
+      secondUrl: 'https://example.test/second',
+      segmentUrlTemplate: 'https://example.test/segments/{index}',
+      key: keyB64,
+      durationMs: 40000,
+      chunkMs: 5000,
+      segmentMs: 15000,
+      preRollPackets: 3
+    });
+    let ended = 0;
+    let errors = 0;
+    player.on('ended', () => { ended++; });
+    player.on('error', () => { errors++; });
+    try {
+      await player.load();
+      await player.play();
+      for (let i = 0; i < 8; i++) {
+        ctxInstance.advance(5.0);
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(errors, 0);
+      assert.equal(endProbes, totalStatus === 204 ? 1 : 0);
+      assert.equal(ended, 1, 'ended should fire even when last segment had totalChunks=0');
+      assert.equal(player.isBuffering, false, 'player must not stay stuck buffering');
+    } finally {
+      player.destroy();
+    }
+  });
+}
+
+test('404 on expired segment emits error and never emits ended', async () => {
+  const keyBytes = webcrypto.getRandomValues(new Uint8Array(32));
+  const keyB64 = Buffer.from(keyBytes).toString('base64url');
+  const cryptoKey = await webcrypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
+  const jobId = webcrypto.getRandomValues(new Uint8Array(16));
+  const salt = webcrypto.getRandomValues(new Uint8Array(8));
+
+  const firstBuf = await makeEncryptedPacket(cryptoKey, jobId, salt, 1, 0, 2, 0);
+  const seg0Buf = await makeEncryptedPacket(cryptoKey, jobId, salt, 2, 2, 2, 0);
+
+  const FakeAudioContext = createFakeAudioContextClass();
+  let ctxInstance;
+  globalThis.AudioContext = class extends FakeAudioContext {
+    constructor() {
+      super();
+      ctxInstance = this;
+    }
+  };
+
+  globalThis.fetch = async (url) => {
+    if (url.endsWith('/first')) {
+      return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => firstBuf };
+    }
+    if (url.endsWith('/segments/0')) {
+      return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => seg0Buf };
+    }
+    return { ok: false, status: 404, headers: new Headers() };
+  };
+
+  const player = new WeblinkPlayer({
+    firstUrl: 'https://example.test/first',
+    secondUrl: 'https://example.test/second',
+    segmentUrlTemplate: 'https://example.test/segments/{index}',
+    key: keyB64,
+    durationMs: 30000,
+    chunkMs: 5000,
+    segmentMs: 10000,
+    preRollPackets: 3
+  });
+
+  let ended = 0;
+  let errors = 0;
+  player.on('ended', () => { ended++; });
+  player.on('error', () => { errors++; });
+
+  try {
+    await player.load();
+    await player.play();
+
+    for (let i = 0; i < 4; i++) {
+      ctxInstance.advance(5.0);
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.ok(errors >= 1, '404 expired job must emit error');
+    assert.equal(ended, 0, '404 expired job must NOT emit ended');
+  } finally {
+    player.destroy();
+  }
+});

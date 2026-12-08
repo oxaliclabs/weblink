@@ -112,11 +112,12 @@ public final class PushClient {
             job.pushState = "FIRST_SENT";
 
             job.doneFuture.get();
-            if (job.state == PrepareJob.State.FAILED || job.secondPacket == null) {
+            byte[] second = job.buildSecondPacket();
+            if (second == null) {
                 job.pushState = "FAILED: job encoding failed";
                 return;
             }
-            postWithRetry(targetUrl, job.jobId, "second", job.secondPacket);
+            postWithRetry(targetUrl, job.jobId, "second", second);
             job.pushState = "SENT";
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
