@@ -33,7 +33,7 @@ gradle jar
 # Output: weblink.jar
 ```
 
-Place the resulting `weblink.jar` in your Lavalink `plugins/` directory. Pre-built release JARs are also attached to GitHub Releases on `v*` tags via GitHub Actions.
+Place the resulting `weblink.jar` in your Lavalink `plugins/` directory. Pre-built release JARs are also attached to GitHub Releases on `v*` and `weblink-v*` tags via GitHub Actions.
 
 ---
 
