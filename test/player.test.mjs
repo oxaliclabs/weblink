@@ -1,0 +1,303 @@
+import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
+import test from 'node:test';
+import { WeblinkPlayer } from '../web/weblink-player.js';
+
+if (!globalThis.crypto) {
+  globalThis.crypto = webcrypto;
+}
+
+function createFakeAudioContextClass() {
+  return class FakeAudioContext {
+    constructor() {
+      this.state = 'running';
+      this._currentTime = 0;
+      this.destination = {};
+      this.sources = [];
+    }
+    get currentTime() {
+      return this._currentTime;
+    }
+    advance(sec) {
+      this._currentTime += sec;
+      for (const src of [...this.sources]) {
+        if (src._started && !src._stopped && this._currentTime >= src._endTime) {
+          src._stopped = true;
+          src.onended?.();
+        }
+      }
+    }
+    async resume() {
+      this.state = 'running';
+    }
+    async close() {}
+    async decodeAudioData(oggBuffer) {
+      assert.ok(oggBuffer.byteLength > 27, 'expected valid Ogg stream');
+      return {
+        duration: 5.0,
+        length: 48000 * 5,
+        sampleRate: 48000,
+        numberOfChannels: 2
+      };
+    }
+    createBufferSource() {
+      const ctx = this;
+      const src = {
+        buffer: null,
+        onended: null,
+        _started: false,
+        _stopped: false,
+        _startTime: 0,
+        _endTime: 0,
+        connect() {},
+        disconnect() {},
+        start(when, offset = 0) {
+          this._started = true;
+          this._startTime = when;
+          this._endTime = when + Math.max(0, this.buffer.duration - offset);
+          ctx.sources.push(this);
+        },
+        stop() {
+          this._stopped = true;
+        }
+      };
+      return src;
+    }
+  };
+}
+
+async function makeEncryptedPacket(cryptoKey, jobId, salt, type, firstChunkIndex, chunkCount, totalChunks) {
+  const chunkMs = 5000;
+  const preRollPackets = 3;
+  const cipherChunks = [];
+
+  for (let i = 0; i < chunkCount; i++) {
+    const chunkIndex = firstChunkIndex + i;
+    const preRollCount = chunkIndex === 0 ? 0 : preRollPackets;
+    const audioCount = 2; // small valid synthetic payload
+    const plain = new Uint8Array(4 + (preRollCount + audioCount) * 6);
+    const pv = new DataView(plain.buffer);
+    pv.setUint16(0, preRollCount, false);
+    pv.setUint16(2, audioCount, false);
+    let off = 4;
+    for (let p = 0; p < preRollCount + audioCount; p++) {
+      pv.setUint16(off, 4, false);
+      plain.set([1, 2, 3, 4], off + 2);
+      off += 6;
+    }
+
+    const nonce = new Uint8Array(12);
+    nonce.set(salt, 0);
+    new DataView(nonce.buffer).setUint32(8, chunkIndex, false);
+    const aad = new Uint8Array(28);
+    aad.set(jobId, 0);
+    aad.set(salt, 16);
+    new DataView(aad.buffer).setUint32(24, chunkIndex, false);
+
+    const ct = new Uint8Array(
+      await webcrypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad, tagLength: 128 }, cryptoKey, plain)
+    );
+    cipherChunks.push({ audioCount, ct });
+  }
+
+  let payloadLen = 0;
+  for (const c of cipherChunks) payloadLen += c.ct.length;
+  const out = new Uint8Array(48 + chunkCount * 8 + payloadLen);
+  const v = new DataView(out.buffer);
+  out.set([0x57, 0x4c, 0x4e, 0x4b], 0); // WLNK
+  out[4] = 1;
+  out[5] = type;
+  out.set(jobId, 8);
+  out.set(salt, 24);
+  v.setUint16(32, chunkMs, false);
+  out[34] = preRollPackets;
+  v.setUint32(36, firstChunkIndex, false);
+  v.setUint32(40, chunkCount, false);
+  v.setUint32(44, totalChunks, false);
+
+  let tableOff = 48;
+  let payOff = 48 + chunkCount * 8;
+  for (const c of cipherChunks) {
+    v.setUint32(tableOff, c.ct.length, false);
+    v.setUint16(tableOff + 4, c.audioCount, false);
+    tableOff += 8;
+    out.set(c.ct, payOff);
+    payOff += c.ct.length;
+  }
+  return out.buffer;
+}
+
+async function setupVectors() {
+  const keyBytes = webcrypto.getRandomValues(new Uint8Array(32));
+  const keyB64 = Buffer.from(keyBytes).toString('base64url');
+  const cryptoKey = await webcrypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
+  const jobId = webcrypto.getRandomValues(new Uint8Array(16));
+  const salt = webcrypto.getRandomValues(new Uint8Array(8));
+
+  const firstBuf = await makeEncryptedPacket(cryptoKey, jobId, salt, 1, 0, 2, 0);
+  const secondBuf = await makeEncryptedPacket(cryptoKey, jobId, salt, 2, 2, 3, 5);
+  return { keyB64, firstBuf, secondBuf };
+}
+
+test('seek while buffering onto an already-loaded chunk clears buffering and unfreezes time', async () => {
+  const { keyB64, firstBuf, secondBuf } = await setupVectors();
+  const FakeAudioContext = createFakeAudioContextClass();
+  let ctxInstance;
+  globalThis.AudioContext = class extends FakeAudioContext {
+    constructor() {
+      super();
+      ctxInstance = this;
+    }
+  };
+
+  let releaseSecond;
+  const secondGate = new Promise((r) => { releaseSecond = r; });
+
+  globalThis.fetch = async (url) => {
+    if (url.endsWith('/first')) {
+      return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => firstBuf };
+    }
+    await secondGate;
+    return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => secondBuf };
+  };
+
+  const player = new WeblinkPlayer({
+    firstUrl: 'https://example.test/first',
+    secondUrl: 'https://example.test/second',
+    key: keyB64,
+    durationMs: 25000,
+    chunkMs: 5000,
+    preRollPackets: 3
+  });
+
+  try {
+    await player.load();
+    await player.play();
+
+    // Seek into SECOND while it is still downloading -> buffering becomes true
+    const pendingSeek = player.seek(12000);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(player.isBuffering, true);
+
+    // Seek back into FIRST (chunk 0, already loaded) -> buffering MUST clear!
+    await player.seek(1000);
+    assert.equal(player.isBuffering, false);
+    ctxInstance.advance(0.5);
+    assert.ok(player.currentTimeMs > 1000, 'currentTimeMs should advance after seeking back to loaded chunk');
+
+    releaseSecond();
+    await pendingSeek;
+  } finally {
+    player.destroy();
+  }
+});
+
+test('failed SECOND download emits error and never emits ended', async () => {
+  const { keyB64, firstBuf } = await setupVectors();
+  const FakeAudioContext = createFakeAudioContextClass();
+  let ctxInstance;
+  globalThis.AudioContext = class extends FakeAudioContext {
+    constructor() {
+      super();
+      ctxInstance = this;
+    }
+  };
+
+  globalThis.fetch = async (url) => {
+    if (url.endsWith('/first')) {
+      return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => firstBuf };
+    }
+    return { ok: false, status: 500, headers: new Headers() };
+  };
+
+  const player = new WeblinkPlayer({
+    firstUrl: 'https://example.test/first',
+    secondUrl: 'https://example.test/second',
+    key: keyB64,
+    durationMs: 25000,
+    chunkMs: 5000,
+    preRollPackets: 3
+  });
+
+  let errorCount = 0;
+  let endedCount = 0;
+  player.on('error', () => { errorCount++; });
+  player.on('ended', () => { endedCount++; });
+
+  try {
+    await player.load();
+    await player.play();
+
+    // Advance past chunk 0 and chunk 1 (end of FIRST)
+    ctxInstance.advance(5.0);
+    await new Promise((r) => setTimeout(r, 10));
+    ctxInstance.advance(5.0);
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.ok(errorCount >= 1, 'error event should have been emitted');
+    assert.equal(endedCount, 0, 'ended event must NOT be emitted when SECOND fails');
+    assert.equal(player.isPlaying, false, 'player should pause cleanly instead of ending');
+  } finally {
+    player.destroy();
+  }
+});
+
+test('mid-track buffering stall re-anchors clock without time drift and caps cache at <= 3 chunks', async () => {
+  const { keyB64, firstBuf, secondBuf } = await setupVectors();
+  const FakeAudioContext = createFakeAudioContextClass();
+  let ctxInstance;
+  globalThis.AudioContext = class extends FakeAudioContext {
+    constructor() {
+      super();
+      ctxInstance = this;
+    }
+  };
+
+  let releaseSecond;
+  const secondGate = new Promise((r) => { releaseSecond = r; });
+
+  globalThis.fetch = async (url) => {
+    if (url.endsWith('/first')) {
+      return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => firstBuf };
+    }
+    await secondGate;
+    return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => secondBuf };
+  };
+
+  const player = new WeblinkPlayer({
+    firstUrl: 'https://example.test/first',
+    secondUrl: 'https://example.test/second',
+    key: keyB64,
+    durationMs: 25000,
+    chunkMs: 5000,
+    preRollPackets: 3
+  });
+
+  try {
+    await player.load();
+    await player.play();
+
+    // Play through chunk 0 (5s) and chunk 1 (5s) -> stalls waiting for chunk 2
+    ctxInstance.advance(5.0);
+    await new Promise((r) => setTimeout(r, 20));
+    ctxInstance.advance(5.0);
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(player.isBuffering, true);
+
+    // Simulate a 4-second network stall while AudioContext clock keeps ticking
+    ctxInstance.advance(4.0);
+    releaseSecond();
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(player.isBuffering, false);
+    // Clock must be re-anchored at chunk 2 (10,000 ms), NOT 14,000 ms!
+    assert.ok(
+      Math.abs(player.currentTimeMs - 10000) < 100,
+      `expected ~10000 ms after stall, got ${player.currentTimeMs}`
+    );
+    assert.ok(player.decodedChunkCount <= 3, `expected <= 3 cached chunks, got ${player.decodedChunkCount}`);
+  } finally {
+    player.destroy();
+  }
+});

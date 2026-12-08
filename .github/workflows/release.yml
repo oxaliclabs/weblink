@@ -1,0 +1,47 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Build weblink.jar with Gradle
+        run: gradle jar
+
+      - name: Run cross-language roundtrip and player tests
+        run: |
+          mkdir -p /tmp/weblink-test
+          javac --release 21 -cp build/libs/weblink.jar -d /tmp/weblink-test test/RoundtripGen.java
+          java -cp "/tmp/weblink-test:build/libs/weblink.jar" xyz.oxalic.weblink.audio.RoundtripGen /tmp/weblink-test
+          node test/roundtrip.mjs /tmp/weblink-test
+          node --test test/player.test.mjs
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/libs/weblink.jar
+          generate_release_notes: true

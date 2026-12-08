@@ -20,8 +20,8 @@ public final class WeblinkConfig {
     private final String pushSecret;
 
     public WeblinkConfig(
-        @Value("${plugins.weblink.first-ms:10000}") int firstMs,
-        @Value("${plugins.weblink.chunk-ms:5000}") int chunkMs,
+        @Value("${plugins.weblink.first-ms:1000}") int firstMs,
+        @Value("${plugins.weblink.chunk-ms:1000}") int chunkMs,
         @Value("${plugins.weblink.pre-roll-packets:3}") int preRollPackets,
         @Value("${plugins.weblink.max-track-ms:3600000}") long maxTrackMs,
         @Value("${plugins.weblink.job-ttl-seconds:600}") long jobTtlSeconds,

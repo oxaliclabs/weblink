@@ -1,5 +1,6 @@
 package xyz.oxalic.weblink.audio;
 
+import com.sedmelluq.discord.lavaplayer.player.AudioConfiguration;
 import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager;
 import com.sedmelluq.discord.lavaplayer.tools.io.MessageInput;
 import com.sedmelluq.discord.lavaplayer.track.AudioTrack;
@@ -36,6 +37,8 @@ public final class JobStore {
     public JobStore(AudioPlayerManager manager, WeblinkConfig config) {
         this.manager = manager;
         this.config = config;
+        manager.getConfiguration().setResamplingQuality(AudioConfiguration.ResamplingQuality.HIGH);
+        manager.getConfiguration().setOpusEncodingQuality(10);
         this.encodingSlots = new Semaphore(config.getMaxJobs());
         this.encoderExecutor = Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "weblink-encoder");

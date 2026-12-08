@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { webcrypto } from 'node:crypto';
+import { parsePacket, buildNonce, buildAad } from '../web/weblink-player.js';
 
 const subtle = webcrypto.subtle;
 
@@ -10,63 +11,12 @@ function b64UrlToBytes(str) {
   return Uint8Array.from(Buffer.from(padded, 'base64'));
 }
 
-function parsePacket(buf) {
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const magic = String.fromCharCode(buf[0], buf[1], buf[2], buf[3]);
-  assert.equal(magic, 'WLNK', 'magic must be WLNK');
-  const version = buf[4];
-  assert.equal(version, 1, 'version must be 1');
-  const type = buf[5];
-  const jobId = buf.slice(8, 24);
-  const salt = buf.slice(24, 32);
-  const chunkMs = view.getUint16(32, false);
-  const preRollPackets = buf[34];
-  const firstChunkIndex = view.getUint32(36, false);
-  const chunkCount = view.getUint32(40, false);
-  const totalChunks = view.getUint32(44, false);
-
-  const tableOffset = 48;
-  let payloadOffset = tableOffset + chunkCount * 8;
-  const chunks = [];
-  for (let i = 0; i < chunkCount; i++) {
-    const entryOffset = tableOffset + i * 8;
-    const cipherLength = view.getUint32(entryOffset, false);
-    const audioPackets = view.getUint16(entryOffset + 4, false);
-    const ciphertext = buf.slice(payloadOffset, payloadOffset + cipherLength);
-    payloadOffset += cipherLength;
-    chunks.push({
-      chunkIndex: firstChunkIndex + i,
-      audioPackets,
-      ciphertext
-    });
-  }
-  assert.equal(payloadOffset, buf.byteLength, 'packet length must match table');
+function parsePacketArray(buf) {
+  const pkt = parsePacket(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
   return {
-    type,
-    jobId,
-    salt,
-    chunkMs,
-    preRollPackets,
-    firstChunkIndex,
-    chunkCount,
-    totalChunks,
-    chunks
+    ...pkt,
+    chunks: Array.from(pkt.chunks.values())
   };
-}
-
-function buildNonce(salt, chunkIndex) {
-  const nonce = new Uint8Array(12);
-  nonce.set(salt, 0);
-  new DataView(nonce.buffer).setUint32(8, chunkIndex, false);
-  return nonce;
-}
-
-function buildAad(jobId, salt, chunkIndex) {
-  const aad = new Uint8Array(28);
-  aad.set(jobId, 0);
-  aad.set(salt, 16);
-  new DataView(aad.buffer).setUint32(24, chunkIndex, false);
-  return aad;
 }
 
 async function decryptChunk(cryptoKey, packet, chunk, overrideIndex = chunk.chunkIndex) {
@@ -114,8 +64,8 @@ async function main() {
   const firstBuf = fs.readFileSync(path.join(vecDir, 'first.wlnk'));
   const secondBuf = fs.readFileSync(path.join(vecDir, 'second.wlnk'));
 
-  const first = parsePacket(firstBuf);
-  const second = parsePacket(secondBuf);
+  const first = parsePacketArray(firstBuf);
+  const second = parsePacketArray(secondBuf);
 
   assert.equal(first.type, 1);
   assert.equal(second.type, 2);
@@ -170,8 +120,8 @@ async function main() {
   );
 
   // Verify short track (< firstMs): SECOND has chunkCount = 0
-  const shortFirst = parsePacket(fs.readFileSync(path.join(vecDir, 'short_first.wlnk')));
-  const shortSecond = parsePacket(fs.readFileSync(path.join(vecDir, 'short_second.wlnk')));
+  const shortFirst = parsePacketArray(fs.readFileSync(path.join(vecDir, 'short_first.wlnk')));
+  const shortSecond = parsePacketArray(fs.readFileSync(path.join(vecDir, 'short_second.wlnk')));
   assert.equal(shortFirst.chunkCount, 1);
   assert.equal(shortFirst.totalChunks, 1);
   assert.equal(shortSecond.chunkCount, 0);

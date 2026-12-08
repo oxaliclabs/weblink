@@ -9,7 +9,7 @@ function b64UrlToBytes(str) {
   return bytes;
 }
 
-function parsePacket(arrayBuffer) {
+export function parsePacket(arrayBuffer) {
   const bytes = new Uint8Array(arrayBuffer);
   if (bytes.byteLength < 48) {
     throw new Error('Packet too small');
@@ -68,14 +68,14 @@ function parsePacket(arrayBuffer) {
   };
 }
 
-function buildNonce(salt, chunkIndex) {
+export function buildNonce(salt, chunkIndex) {
   const nonce = new Uint8Array(12);
   nonce.set(salt, 0);
   new DataView(nonce.buffer).setUint32(8, chunkIndex, false);
   return nonce;
 }
 
-function buildAad(jobId, salt, chunkIndex) {
+export function buildAad(jobId, salt, chunkIndex) {
   const aad = new Uint8Array(28);
   aad.set(jobId, 0);
   aad.set(salt, 16);
@@ -174,6 +174,7 @@ export class WeblinkPlayer {
   #firstPacket = null;
   #secondPacket = null;
   #secondPromise = null;
+  #secondError = null;
   #totalChunks = 0;
 
   #audioCtx = null;
@@ -194,7 +195,7 @@ export class WeblinkPlayer {
 
   #listeners = new Map();
 
-  constructor({ firstUrl, secondUrl, key, durationMs, chunkMs = 5000, preRollPackets = 3 }) {
+  constructor({ firstUrl, secondUrl, key, durationMs, chunkMs = 1000, preRollPackets = 3 }) {
     this.#firstUrl = firstUrl;
     this.#secondUrl = secondUrl;
     this.#rawKeyB64 = key;
@@ -239,11 +240,19 @@ export class WeblinkPlayer {
     return this.#playing;
   }
 
+  get isBuffering() {
+    return this.#buffering;
+  }
+
+  get decodedChunkCount() {
+    return this.#decodedCache.size;
+  }
+
   async load() {
     const keyBytes = b64UrlToBytes(this.#rawKeyB64);
     this.#rawKeyB64 = null;
     try {
-      this.#cryptoKey = await crypto.subtle.importKey(
+      this.#cryptoKey = await globalThis.crypto.subtle.importKey(
         'raw',
         keyBytes,
         'AES-GCM',
@@ -255,7 +264,7 @@ export class WeblinkPlayer {
     }
 
     if (!this.#audioCtx) {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
       this.#audioCtx = new AudioCtx({ sampleRate: 48000 });
     }
 
@@ -264,6 +273,7 @@ export class WeblinkPlayer {
     }
 
     // Fetch FIRST and SECOND in parallel
+    this.#secondError = null;
     const firstPromise = this.#fetchPacket(this.#firstUrl);
     this.#secondPromise = this.#fetchPacket(this.#secondUrl)
       .then((buf) => {
@@ -274,6 +284,7 @@ export class WeblinkPlayer {
         return this.#secondPacket;
       })
       .catch((err) => {
+        this.#secondError = err;
         this.#emit('error', err);
       });
 
@@ -371,11 +382,29 @@ export class WeblinkPlayer {
     const offsetSec = (ms % this.#chunkMs) / 1000;
 
     if (!this.#hasChunk(chunkIndex)) {
+      if (this.#secondError) {
+        this.#setBuffering(false);
+        this.#emit('error', this.#secondError);
+        this.pause();
+        return;
+      }
+      if (this.#secondPacket) {
+        this.#setBuffering(false);
+        this.#handleEnded();
+        return;
+      }
+      this.#positionMs = ms;
       this.#setBuffering(true);
       await this.#secondPromise;
       if (gen !== this.#playGen || !this.#playing) return;
-      this.#setBuffering(false);
+      if (this.#secondError) {
+        this.#setBuffering(false);
+        this.pause();
+        return;
+      }
     }
+
+    this.#setBuffering(false);
 
     if (this.#totalChunks > 0 && chunkIndex >= this.#totalChunks) {
       this.#handleEnded();
@@ -393,7 +422,11 @@ export class WeblinkPlayer {
 
     if (gen !== this.#playGen || !this.#playing) return;
     if (!buffer) {
-      this.#handleEnded();
+      if (this.#secondError) {
+        this.pause();
+      } else {
+        this.#handleEnded();
+      }
       return;
     }
 
@@ -422,7 +455,14 @@ export class WeblinkPlayer {
     src.buffer = buffer;
     src.connect(this.#audioCtx.destination);
 
-    const startTime = Math.max(this.#audioCtx.currentTime, this.#nextScheduleCtxTime);
+    const now = this.#audioCtx.currentTime;
+    const stalled = now > this.#nextScheduleCtxTime + 0.005;
+    const startTime = Math.max(now, this.#nextScheduleCtxTime);
+    if (stalled && offsetSec === 0) {
+      this.#playAnchorPosMs = chunkIndex * this.#chunkMs;
+      this.#playAnchorCtxTime = startTime;
+    }
+
     const playDuration = buffer.duration - offsetSec;
     src.start(startTime, offsetSec);
     this.#nextScheduleCtxTime = startTime + playDuration;
@@ -435,12 +475,25 @@ export class WeblinkPlayer {
 
       this.#evictDistantChunks(chunkIndex + 1);
       const nextIdx = chunkIndex + 1;
+      if (this.#secondError && !this.#hasChunk(nextIdx)) {
+        this.pause();
+        return;
+      }
       if (this.#totalChunks > 0 && nextIdx >= this.#totalChunks && this.#activeSources.size === 0) {
         this.#handleEnded();
       } else {
+        if (this.#activeSources.size === 0 && !this.#hasChunk(this.#scheduledUntilChunk + 1) && !this.#secondPacket) {
+          this.#positionMs = this.currentTimeMs;
+          this.#setBuffering(true);
+        }
         this.#pumpNextChunks(this.#scheduledUntilChunk + 1, gen);
       }
     };
+
+    // Pre-decode and schedule the next chunk while this one is playing for gapless joins
+    if (this.#scheduledUntilChunk < chunkIndex + 1) {
+      this.#pumpNextChunks(chunkIndex + 1, gen);
+    }
   }
 
   async #pumpNextChunks(startIndex, gen) {
@@ -450,10 +503,27 @@ export class WeblinkPlayer {
     if (this.#totalChunks > 0 && startIndex >= this.#totalChunks) return;
 
     if (!this.#hasChunk(startIndex)) {
+      if (this.#secondError) {
+        this.#setBuffering(false);
+        this.pause();
+        return;
+      }
       if (this.#secondPacket) return; // truly at end
-      this.#setBuffering(true);
+      if (this.#activeSources.size === 0) {
+        this.#positionMs = this.currentTimeMs;
+        this.#setBuffering(true);
+      }
       await this.#secondPromise;
       if (gen !== this.#playGen || !this.#playing) return;
+      if (this.#secondError) {
+        this.#setBuffering(false);
+        this.pause();
+        return;
+      }
+      if (this.#audioCtx.currentTime > this.#nextScheduleCtxTime + 0.005) {
+        this.#playAnchorPosMs = startIndex * this.#chunkMs;
+        this.#playAnchorCtxTime = this.#audioCtx.currentTime;
+      }
       this.#setBuffering(false);
     }
 
@@ -513,7 +583,7 @@ export class WeblinkPlayer {
     const nonce = buildNonce(packet.salt, chunk.chunkIndex);
     const aad = buildAad(packet.jobId, packet.salt, chunk.chunkIndex);
 
-    const plainBuf = await crypto.subtle.decrypt(
+    const plainBuf = await globalThis.crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: nonce, additionalData: aad, tagLength: 128 },
       this.#cryptoKey,
       chunk.ciphertext

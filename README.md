@@ -17,13 +17,23 @@ See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the exact binary format and cryptog
 
 ## Building
 
-Requires **Java 21** and a runnable **Lavalink 4.2.x JAR** (`Lavalink.jar`):
+Requires **Java 21**. You can build with either **Gradle** or `build.ps1`:
+
+**Gradle (cross-platform):**
+
+```bash
+gradle jar
+# Output: build/libs/weblink.jar
+```
+
+**PowerShell (against a local `Lavalink.jar`):**
 
 ```powershell
 .\build.ps1 -LavalinkJar path\to\Lavalink.jar
+# Output: weblink.jar
 ```
 
-This produces `weblink.jar` in the repository root with zero external Java dependencies. Place `weblink.jar` in your Lavalink `plugins/` directory.
+Place the resulting `weblink.jar` in your Lavalink `plugins/` directory. Pre-built release JARs are also attached to GitHub Releases on `v*` tags via GitHub Actions.
 
 ---
 
@@ -34,8 +44,8 @@ All settings are optional and work with zero configuration:
 ```yaml
 plugins:
   weblink:
-    first-ms: 10000          # Duration of FIRST packet in ms (must be a multiple of chunk-ms)
-    chunk-ms: 5000           # Chunk size in ms (must be a multiple of 20)
+    first-ms: 1000           # Duration of FIRST packet in ms (must be a multiple of chunk-ms)
+    chunk-ms: 1000           # Chunk size in ms (must be a multiple of 20)
     pre-roll-packets: 3      # Opus pre-roll frames per chunk (3 = 60 ms)
     max-track-ms: 3600000    # Max track length (1 hour)
     job-ttl-seconds: 600     # Job lifetime after completion (10 minutes)
@@ -76,6 +86,17 @@ Both return `Content-Type: application/vnd.weblink.packet` and support `Range` r
 - **Player module:** `web/weblink-player.js` (vanilla ES module, zero dependencies, uses WebCodecs `AudioDecoder` with an Ogg Opus + `AudioContext.decodeAudioData` fallback).
 - **Demo page:** `web/demo.html`
 - **Example backend:** `examples/backend/server.mjs`
+
+> [!IMPORTANT]
+> **CORS setup for the demo:** The example backend serves `demo.html` on `http://127.0.0.1:3000`, while the browser fetches packets directly from Lavalink on `http://127.0.0.1:2333`. Because `allowed-origins` is empty by default, you **must** add the demo origin to Lavalink's `application.yml` before running the demo (or proxy `/v4/weblink/packets` through your backend):
+>
+> ```yaml
+> plugins:
+>   weblink:
+>     allowed-origins: "http://127.0.0.1:3000"
+> ```
+>
+> **Example backend warning:** `examples/backend/server.mjs` has no user authentication (`TODO: your auth here` on `GET /api/session/:id/key`) and allows anyone who can reach `POST /api/session` to start encoding jobs. Add your own authentication before deploying it.
 
 Run the example backend:
 
