@@ -5,9 +5,9 @@ Weblink is a Lavalink 4 plugin that prepares **encrypted, seekable audio packets
 ## How it works
 
 1. Your backend generates a random 32-byte per-track key and calls `POST /v4/weblink/prepare` with the Lavalink `encodedTrack` and `X-Weblink-Key`.
-2. Weblink decodes/encodes the track into 48 kHz stereo Opus frames as fast as the source allows, groups them into 5-second chunks with 3 pre-roll packets (60 ms) for gapless joins, and encrypts each chunk independently with **AES-256-GCM**.
+2. Weblink decodes/encodes the track into 48 kHz stereo Opus frames as fast as the source allows, groups them into 1-second chunks with 3 pre-roll packets (60 ms) for gapless joins, and encrypts each chunk independently with **AES-256-GCM**.
 3. Two `WLNK` packets are produced:
-   - **FIRST** (~10 s): ready quickly so playback starts right away.
+   - **FIRST** (5 s by default): ready quickly so playback starts right away.
    - **SECOND** (rest of the track): downloaded in parallel and sliced on the client so only the current/next chunk is decrypted in memory.
 4. Your backend hands the `firstUrl`, `secondUrl`, and (after your own auth/session check) the key to the browser player (`web/weblink-player.js`).
 
@@ -54,8 +54,8 @@ plugins:
     allowed-origins: ""      # Comma-separated CORS origins for packet GETs (empty = no CORS headers)
     push-allowlist: ""       # Comma-separated HTTPS hosts allowed for push mode (empty = disabled)
     push-secret: ""          # Optional HMAC-SHA256 secret for X-Weblink-Signature in push mode
-    resampling-quality: ""   # Optional: LOW, MEDIUM, or HIGH (empty = leave Lavalink default untouched)
-    opus-encoding-quality: -1 # Optional: 0..10 (-1 = leave Lavalink default untouched)
+    resampling-quality: ""   # Optional: LOW, MEDIUM, or HIGH (node-wide shared config; empty = untouched)
+    opus-encoding-quality: -1 # Optional: 0..10 (node-wide shared config; -1 = untouched)
 ```
 
 ---

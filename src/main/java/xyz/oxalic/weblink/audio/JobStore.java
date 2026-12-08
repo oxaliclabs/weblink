@@ -38,12 +38,21 @@ public final class JobStore {
         this.manager = manager;
         this.config = config;
         if (!config.getResamplingQuality().isEmpty()) {
-            manager.getConfiguration().setResamplingQuality(
-                AudioConfiguration.ResamplingQuality.valueOf(config.getResamplingQuality().toUpperCase())
-            );
+            try {
+                manager.getConfiguration().setResamplingQuality(
+                    AudioConfiguration.ResamplingQuality.valueOf(config.getResamplingQuality().toUpperCase())
+                );
+            } catch (IllegalArgumentException ignored) {
+                System.err.println("[Weblink] Ignoring invalid plugins.weblink.resampling-quality: "
+                    + config.getResamplingQuality());
+            }
         }
-        if (config.getOpusEncodingQuality() >= 0 && config.getOpusEncodingQuality() <= 10) {
-            manager.getConfiguration().setOpusEncodingQuality(config.getOpusEncodingQuality());
+        int opusQuality = config.getOpusEncodingQuality();
+        if (opusQuality >= 0 && opusQuality <= 10) {
+            manager.getConfiguration().setOpusEncodingQuality(opusQuality);
+        } else if (opusQuality != -1) {
+            System.err.println("[Weblink] Ignoring out-of-range plugins.weblink.opus-encoding-quality (expected 0..10): "
+                + opusQuality);
         }
         this.encodingSlots = new Semaphore(config.getMaxJobs());
         this.encoderExecutor = Executors.newCachedThreadPool(r -> {
