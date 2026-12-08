@@ -1,3 +1,18 @@
+function waitForRetry(ms, signal) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      reject(signal.reason);
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 function b64UrlToBytes(str) {
   const normalized = str.replace(/-/g, '+').replace(/_/g, '/');
   const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
@@ -177,6 +192,7 @@ export class WeblinkPlayer {
   #secondPacket = null;
   #secondPromise = null;
   #secondError = null;
+  #requestController = new AbortController();
   #segmentPackets = new Map(); // segmentIndex -> parsedPacket
   #segmentPromises = new Map(); // segmentIndex -> Promise<parsedPacket|null>
   #segmentChunks = new Map(); // chunkIndex -> { packet, chunk }
@@ -270,6 +286,8 @@ export class WeblinkPlayer {
   }
 
   async load() {
+    const { signal } = this.#requestController;
+    signal.throwIfAborted();
     const keyBytes = b64UrlToBytes(this.#rawKeyB64);
     this.#rawKeyB64 = null;
     try {
@@ -283,6 +301,7 @@ export class WeblinkPlayer {
     } finally {
       keyBytes.fill(0);
     }
+    signal.throwIfAborted();
 
     if (!this.#audioCtx) {
       const AudioCtx = globalThis.AudioContext || globalThis.webkitAudioContext;
@@ -292,6 +311,7 @@ export class WeblinkPlayer {
     if (this.#useWebCodecs === null) {
       this.#useWebCodecs = await this.#checkWebCodecsSupport();
     }
+    signal.throwIfAborted();
 
     // Fetch FIRST and either progressive segments or monolithic SECOND in parallel
     this.#secondError = null;
@@ -300,7 +320,8 @@ export class WeblinkPlayer {
       this.#secondPromise = this.#fetchAllSegments();
     } else {
       this.#secondPromise = this.#fetchPacket(this.#secondUrl)
-        .then((buf) => {
+        .then(({ buf }) => {
+          signal.throwIfAborted();
           this.#secondPacket = parsePacket(buf);
           if (this.#secondPacket.totalChunks > 0) {
             this.#totalChunks = this.#secondPacket.totalChunks;
@@ -308,12 +329,14 @@ export class WeblinkPlayer {
           return this.#secondPacket;
         })
         .catch((err) => {
+          if (signal.aborted) return;
           this.#secondError = err;
           this.#emit('error', err);
         });
     }
 
-    const firstBuf = await firstPromise;
+    const { buf: firstBuf } = await firstPromise;
+    signal.throwIfAborted();
     this.#firstPacket = parsePacket(firstBuf);
     this.#chunkMs = this.#firstPacket.chunkMs;
     this.#preRollPackets = this.#firstPacket.preRollPackets;
@@ -323,6 +346,7 @@ export class WeblinkPlayer {
 
     // Decrypt and decode chunk 0 so playback starts immediately
     await this.#getDecodedChunk(0);
+    signal.throwIfAborted();
     this.#emit('ready', { durationMs: this.#durationMs });
   }
 
@@ -335,6 +359,7 @@ export class WeblinkPlayer {
     if (this.#audioCtx.state === 'suspended') {
       await this.#audioCtx.resume();
     }
+    this.#requestController.signal.throwIfAborted();
     this.#playing = true;
     this.#startPlaybackFrom(this.#positionMs);
   }
@@ -360,7 +385,9 @@ export class WeblinkPlayer {
   }
 
   destroy() {
+    this.#requestController.abort();
     this.#playing = false;
+    this.#buffering = false;
     this.#stopScheduledSources();
     this.#stopTimeTimer();
     this.#decodedCache.clear();
@@ -391,8 +418,10 @@ export class WeblinkPlayer {
 
   async #fetchAllSegments() {
     let index = 0;
-    while (!this.#allSegmentsDone && !this.#secondError) {
+    const { signal } = this.#requestController;
+    while (!signal.aborted && !this.#allSegmentsDone && !this.#secondError) {
       const pkt = await this.#ensureSegment(index);
+      if (signal.aborted) return;
       if (!pkt || (this.#totalChunks > 0 && pkt.firstChunkIndex + pkt.chunkCount >= this.#totalChunks)) {
         this.#allSegmentsDone = !this.#secondError;
         break;
@@ -409,7 +438,8 @@ export class WeblinkPlayer {
   }
 
   async #ensureSegment(segIndex) {
-    if (segIndex < 0) return null;
+    const { signal } = this.#requestController;
+    if (signal.aborted || segIndex < 0) return null;
     if (this.#segmentPackets.has(segIndex)) {
       return this.#segmentPackets.get(segIndex);
     }
@@ -421,52 +451,28 @@ export class WeblinkPlayer {
     const url = this.#segmentUrlTemplate.replace('{index}', String(segIndex));
     const p = (async () => {
       try {
-        let retries = 0;
-        while (true) {
-          let resp;
-          let buf;
-          try {
-            resp = await fetch(url, { credentials: 'omit' });
-            if (resp.ok && resp.status !== 202 && resp.status !== 204) {
-              buf = await resp.arrayBuffer();
-            }
-          } catch (err) {
-            if (retries >= 2 || err?.name === 'AbortError') throw err;
-            retries++;
-            await new Promise((resolve) => setTimeout(resolve, 200 * retries));
-            continue;
-          }
-          if (resp.status === 202) {
-            const retryAfter = parseInt(resp.headers.get('Retry-After') || '1', 10);
-            await new Promise((r) => setTimeout(r, Math.max(1, retryAfter) * 1000));
-            continue;
-          }
-          if (resp.status === 404) {
-            throw new Error(`Job expired or not found (404) for ${url}`);
-          }
-          if (!resp.ok) {
-            throw new Error(`Segment fetch failed (${resp.status}) for ${url}`);
-          }
-          const hdrTotal = Number(resp.headers.get('X-Weblink-Total-Chunks') || '0');
-          const hasTotal = Number.isSafeInteger(hdrTotal) && hdrTotal > 0;
-          if (resp.status === 204) {
-            if (!hasTotal) throw new Error(`Missing or invalid chunk count for ${url}`);
-            this.#totalChunks = hdrTotal;
-            return null;
-          }
-          const pkt = parsePacket(buf);
-          this.#segmentPackets.set(segIndex, pkt);
-          for (const [cIdx, chunk] of pkt.chunks.entries()) {
-            this.#segmentChunks.set(cIdx, { packet: pkt, chunk });
-          }
-          if (pkt.totalChunks > 0) {
-            this.#totalChunks = pkt.totalChunks;
-          } else if (hasTotal) {
-            this.#totalChunks = hdrTotal;
-          }
-          return pkt;
+        const { resp, buf } = await this.#fetchPacket(url, true);
+        signal.throwIfAborted();
+        const hdrTotal = Number(resp.headers.get('X-Weblink-Total-Chunks') || '0');
+        const hasTotal = Number.isSafeInteger(hdrTotal) && hdrTotal > 0;
+        if (resp.status === 204) {
+          if (!hasTotal) throw new Error(`Missing or invalid chunk count for ${url}`);
+          this.#totalChunks = hdrTotal;
+          return null;
         }
+        const pkt = parsePacket(buf);
+        this.#segmentPackets.set(segIndex, pkt);
+        for (const [cIdx, chunk] of pkt.chunks.entries()) {
+          this.#segmentChunks.set(cIdx, { packet: pkt, chunk });
+        }
+        if (pkt.totalChunks > 0) {
+          this.#totalChunks = pkt.totalChunks;
+        } else if (hasTotal) {
+          this.#totalChunks = hdrTotal;
+        }
+        return pkt;
       } catch (err) {
+        if (signal.aborted) return null;
         this.#secondError = err;
         this.#emit('error', err);
         return null;
@@ -492,18 +498,47 @@ export class WeblinkPlayer {
     return this.#hasChunk(chunkIndex);
   }
 
-  async #fetchPacket(url) {
+  async #fetchPacket(url, segment = false) {
+    const { signal } = this.#requestController;
+    let retries = 0;
     while (true) {
-      const resp = await fetch(url, { credentials: 'omit' });
-      if (resp.status === 202) {
-        const retryAfter = parseInt(resp.headers.get('Retry-After') || '2', 10);
-        await new Promise((r) => setTimeout(r, Math.max(1, retryAfter) * 1000));
+      signal.throwIfAborted();
+      let resp;
+      let failure;
+      try {
+        resp = await fetch(url, { credentials: 'omit', signal });
+        signal.throwIfAborted();
+        if (resp.ok && resp.status !== 202) {
+          const buf = segment && resp.status === 204 ? null : await resp.arrayBuffer();
+          signal.throwIfAborted();
+          return { resp, buf };
+        }
+      } catch (err) {
+        signal.throwIfAborted();
+        if (err?.name === 'AbortError') throw err;
+        failure = err;
+      }
+
+      if (resp?.status === 202) {
+        const fallback = segment ? 1 : 2;
+        const retryAfter = parseInt(resp.headers.get('Retry-After'), 10);
+        await waitForRetry((Number.isFinite(retryAfter) ? Math.max(1, retryAfter) : fallback) * 1000, signal);
         continue;
       }
-      if (!resp.ok) {
-        throw new Error(`Packet fetch failed (${resp.status}) for ${url}`);
+
+      if (resp && !resp.ok) {
+        const { status } = resp;
+        const failedJob = status === 502 && resp.headers.get('X-Weblink-Job-Failed') === '1';
+        resp.body?.cancel().catch(() => {});
+        if (failedJob) throw new Error(`Job failed (502) for ${url}`);
+        if (segment && status === 404) throw new Error(`Job expired or not found (404) for ${url}`);
+        failure = new Error(`${segment ? 'Segment' : 'Packet'} fetch failed (${status}) for ${url}`);
+        if (status !== 502 && status !== 503 && status !== 504) throw failure;
       }
-      return await resp.arrayBuffer();
+
+      if (retries >= 2) throw failure;
+      retries++;
+      await waitForRetry(200 * retries, signal);
     }
   }
 
@@ -546,6 +581,7 @@ export class WeblinkPlayer {
     try {
       buffer = await this.#getDecodedChunk(chunkIndex);
     } catch (err) {
+      if (gen !== this.#playGen || !this.#playing) return;
       this.#emit('error', err);
       this.pause();
       return;
@@ -671,6 +707,7 @@ export class WeblinkPlayer {
         this.#scheduleChunk(startIndex, buf, 0, gen);
       }
     } catch (err) {
+      if (gen !== this.#playGen || !this.#playing) return;
       this.#emit('error', err);
     }
   }
@@ -708,6 +745,7 @@ export class WeblinkPlayer {
 
     const promise = this.#decryptAndDecode(entry.packet, entry.chunk)
       .then((audioBuffer) => {
+        this.#requestController.signal.throwIfAborted();
         this.#decodedCache.set(chunkIndex, audioBuffer);
         this.#evictDistantChunks(chunkIndex);
         return audioBuffer;

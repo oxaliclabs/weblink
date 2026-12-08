@@ -377,9 +377,14 @@ test('progressive playback continues after segment request and response failures
   let segmentAttempts = 0;
   let finishSeg1;
   const seg1Downloaded = new Promise((resolve) => { finishSeg1 = resolve; });
+  let firstAttempts = 0;
 
   globalThis.fetch = async (url) => {
     if (url.endsWith('/first')) {
+      firstAttempts++;
+      if (firstAttempts <= 2) {
+        return { ok: false, status: firstAttempts === 1 ? 503 : 504, headers: new Headers() };
+      }
       return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => firstBuf };
     }
     if (url.endsWith('/segments/0')) {
@@ -419,6 +424,7 @@ test('progressive playback continues after segment request and response failures
 
   try {
     await player.load();
+    assert.equal(firstAttempts, 3);
     await player.play();
 
     // Play through FIRST (chunks 0, 1) and segment 0 (chunks 2, 3) BEFORE segment 1 is released
@@ -437,6 +443,74 @@ test('progressive playback continues after segment request and response failures
       await new Promise((r) => setTimeout(r, 15));
     }
     assert.equal(ended, 1, 'track should end cleanly after final segment');
+  } finally {
+    player.destroy();
+  }
+});
+
+for (const progressive of [true, false]) {
+  test(`destroy aborts FIRST and stops ${progressive ? 'segment polling' : 'SECOND retries'}`, { timeout: 3000 }, async () => {
+    globalThis.AudioContext = createFakeAudioContextClass();
+    const requests = [];
+    let notifyBackgroundRequest;
+    const backgroundStarted = new Promise((resolve) => { notifyBackgroundRequest = resolve; });
+    globalThis.fetch = async (url, { signal }) => {
+      requests.push({ url, signal });
+      if (url.endsWith('/first')) {
+        return new Promise((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+      }
+      notifyBackgroundRequest();
+      return progressive
+        ? { ok: true, status: 202, headers: new Headers({ 'Retry-After': '1' }) }
+        : { ok: false, status: 502, headers: new Headers() };
+    };
+
+    const player = new WeblinkPlayer({
+      firstUrl: 'https://example.test/first',
+      secondUrl: 'https://example.test/second',
+      segmentUrlTemplate: progressive ? 'https://example.test/segments/{index}' : null,
+      key: Buffer.alloc(32).toString('base64url'),
+      durationMs: 30000
+    });
+    const events = [];
+    player.on('error', () => events.push('error'));
+    player.on('ready', () => events.push('ready'));
+    const loadAborted = assert.rejects(player.load(), { name: 'AbortError' });
+    await backgroundStarted;
+    // Let the background response enter its polling or retry delay.
+    await new Promise((resolve) => setImmediate(resolve));
+    player.destroy();
+
+    await loadAborted;
+    assert.equal(requests.length, 2);
+    assert.ok(requests.every(({ signal }) => signal.aborted));
+    await new Promise((resolve) => setTimeout(resolve, progressive ? 1100 : 300));
+    assert.equal(requests.length, 2);
+    assert.deepEqual(events, []);
+  });
+}
+
+test('marked failed jobs return a terminal 502 on FIRST and SECOND', async () => {
+  globalThis.AudioContext = createFakeAudioContextClass();
+  const headers = new Headers({ 'X-Weblink-Job-Failed': '1' });
+  const requests = [];
+  globalThis.fetch = async (url) => {
+    requests.push(url);
+    return { ok: false, status: 502, headers };
+  };
+  const player = new WeblinkPlayer({
+    firstUrl: 'https://example.test/first',
+    secondUrl: 'https://example.test/second',
+    key: Buffer.alloc(32).toString('base64url'),
+    durationMs: 30000
+  });
+  const backgroundError = new Promise((resolve) => player.on('error', resolve));
+  try {
+    await assert.rejects(player.load(), /Job failed \(502\).*first/);
+    assert.match((await backgroundError).message, /Job failed \(502\).*second/);
+    assert.equal(requests.length, 2);
   } finally {
     player.destroy();
   }

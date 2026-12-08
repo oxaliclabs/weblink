@@ -149,6 +149,7 @@ public final class PrepareController {
             job.awaitFirstReady(PREPARE_WAIT_MS);
         }
         if (job.state == PrepareJob.State.FAILED) {
+            response.setHeader("X-Weblink-Job-Failed", "1");
             response.sendError(502, "Job failed");
             return;
         }
@@ -179,6 +180,7 @@ public final class PrepareController {
             job.awaitDone(SECOND_WAIT_MS);
         }
         if (job.state == PrepareJob.State.FAILED) {
+            response.setHeader("X-Weblink-Job-Failed", "1");
             response.sendError(502, "Job failed");
             return;
         }
@@ -224,6 +226,7 @@ public final class PrepareController {
             return;
         }
         if (state == PrepareJob.State.FAILED) {
+            response.setHeader("X-Weblink-Job-Failed", "1");
             response.sendError(502, "Job failed");
             return;
         }
@@ -288,7 +291,7 @@ public final class PrepareController {
         String origin = request.getHeader("Origin");
         if (origin != null && config.getAllowedOrigins().contains(origin)) {
             response.setHeader("Access-Control-Allow-Origin", origin);
-            response.setHeader("Access-Control-Expose-Headers", "X-Weblink-Total-Chunks, Retry-After");
+            response.setHeader("Access-Control-Expose-Headers", "X-Weblink-Total-Chunks, X-Weblink-Job-Failed, Retry-After");
             response.setHeader("Vary", "Origin");
         }
     }
