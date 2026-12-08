@@ -28,7 +28,7 @@ Each prepared track exposes the following packets:
 - **FIRST (`type = 1`):** Contains chunks `0 .. (firstMs / chunkMs) - 1`.
 - **SECOND (`type = 2`):** Contains all remaining chunks. Weblink assembles it for a `/second` request or a push delivery. If the track is shorter than `firstMs`, `SECOND` is still valid with `chunkCount = 0`.
 - **Progressive segments (`type = 2`):** Each packet contains a consecutive subset of the chunks after FIRST. When encoding is complete, segment responses include `X-Weblink-Total-Chunks` with the count across FIRST and all segments. A segment index beyond the end of a completed job returns `204 No Content` with that header. A missing, expired, or evicted job returns `404 Not Found`. A segment still being encoded returns `202 Accepted` with `Retry-After`.
-- **Failed jobs:** FIRST, SECOND, and segment endpoints return `502 Bad Gateway` with `X-Weblink-Job-Failed: 1` when the encoding job has failed. The player treats this as terminal. It retries unmarked `502`, `503`, and `504` responses and network failures up to twice.
+- **Failed jobs and retries:** FIRST, SECOND, and segment endpoints return `502 Bad Gateway` with `X-Weblink-Job-Failed: 1` when the encoding job has failed. The player treats this as terminal. For unmarked `502`, `503`, and `504` responses and network failures, it waits 250 ms, 500 ms, 1 s, 2 s, 4 s, and 4 s between attempts. If playback pauses after a segment exhausts its retries, calling `play()` again resumes from the current position and reuses downloaded packets. The job must still be available on the server.
 
 ### Header (48 bytes)
 

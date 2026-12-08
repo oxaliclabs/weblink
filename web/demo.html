@@ -154,6 +154,7 @@
         });
 
         player.on('timeupdate', ({ currentTimeMs, durationMs }) => {
+          playBtn.textContent = player.isPlaying ? 'Pause' : 'Play';
           if (!isSeeking) {
             seekBar.value = String(Math.floor(currentTimeMs));
           }
@@ -184,8 +185,8 @@
         statusEl.textContent = 'Paused';
       } else {
         await player.play();
-        playBtn.textContent = 'Pause';
-        statusEl.textContent = 'Playing';
+        playBtn.textContent = player.isPlaying ? 'Pause' : 'Play';
+        if (player.isPlaying && !player.isBuffering) statusEl.textContent = 'Playing';
       }
     });
 

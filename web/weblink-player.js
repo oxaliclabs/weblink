@@ -1,3 +1,11 @@
+const PACKET_RETRY_DELAYS_MS = [250, 500, 1000, 2000, 4000, 4000];
+
+class PacketRetriesExhaustedError extends Error {
+  constructor(cause) {
+    super(cause?.message || 'Packet request failed', { cause });
+  }
+}
+
 function waitForRetry(ms, signal) {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -196,6 +204,7 @@ export class WeblinkPlayer {
   #segmentPackets = new Map(); // segmentIndex -> parsedPacket
   #segmentPromises = new Map(); // segmentIndex -> Promise<parsedPacket|null>
   #segmentChunks = new Map(); // chunkIndex -> { packet, chunk }
+  #segmentFetchRun = 0;
   #allSegmentsDone = false;
   #totalChunks = 0;
 
@@ -360,6 +369,11 @@ export class WeblinkPlayer {
       await this.#audioCtx.resume();
     }
     this.#requestController.signal.throwIfAborted();
+    if (this.#playing) return;
+    if (this.#segmentUrlTemplate && this.#secondError instanceof PacketRetriesExhaustedError) {
+      this.#secondError = null;
+      this.#secondPromise = this.#fetchAllSegments();
+    }
     this.#playing = true;
     this.#startPlaybackFrom(this.#positionMs);
   }
@@ -370,6 +384,7 @@ export class WeblinkPlayer {
     this.#playing = false;
     this.#stopScheduledSources();
     this.#stopTimeTimer();
+    this.#setBuffering(false);
     this.#emit('timeupdate', { currentTimeMs: this.#positionMs, durationMs: this.#durationMs });
   }
 
@@ -417,11 +432,12 @@ export class WeblinkPlayer {
   }
 
   async #fetchAllSegments() {
+    const run = ++this.#segmentFetchRun;
     let index = 0;
     const { signal } = this.#requestController;
     while (!signal.aborted && !this.#allSegmentsDone && !this.#secondError) {
       const pkt = await this.#ensureSegment(index);
-      if (signal.aborted) return;
+      if (signal.aborted || run !== this.#segmentFetchRun) return;
       if (!pkt || (this.#totalChunks > 0 && pkt.firstChunkIndex + pkt.chunkCount >= this.#totalChunks)) {
         this.#allSegmentsDone = !this.#secondError;
         break;
@@ -473,6 +489,7 @@ export class WeblinkPlayer {
         return pkt;
       } catch (err) {
         if (signal.aborted) return null;
+        if (this.#secondError && !(this.#secondError instanceof PacketRetriesExhaustedError)) return null;
         this.#secondError = err;
         this.#emit('error', err);
         return null;
@@ -536,9 +553,8 @@ export class WeblinkPlayer {
         if (status !== 502 && status !== 503 && status !== 504) throw failure;
       }
 
-      if (retries >= 2) throw failure;
-      retries++;
-      await waitForRetry(200 * retries, signal);
+      if (retries >= PACKET_RETRY_DELAYS_MS.length) throw new PacketRetriesExhaustedError(failure);
+      await waitForRetry(PACKET_RETRY_DELAYS_MS[retries++], signal);
     }
   }
 
@@ -549,7 +565,6 @@ export class WeblinkPlayer {
 
     if (!this.#hasChunk(chunkIndex)) {
       if (this.#secondError) {
-        this.#setBuffering(false);
         this.#emit('error', this.#secondError);
         this.pause();
         return;
@@ -564,13 +579,10 @@ export class WeblinkPlayer {
       await this.#waitForChunk(chunkIndex);
       if (gen !== this.#playGen || !this.#playing) return;
       if (this.#secondError) {
-        this.#setBuffering(false);
         this.pause();
         return;
       }
     }
-
-    this.#setBuffering(false);
 
     if (this.#totalChunks > 0 && chunkIndex >= this.#totalChunks) {
       this.#handleEnded();
@@ -603,6 +615,8 @@ export class WeblinkPlayer {
     this.#nextScheduleCtxTime = now;
     this.#scheduledUntilChunk = chunkIndex - 1;
 
+    this.#setBuffering(false);
+    if (gen !== this.#playGen || !this.#playing) return;
     this.#scheduleChunk(chunkIndex, buffer, offsetSec, gen);
     this.#evictDistantChunks(chunkIndex);
     this.#startTimeTimer();
@@ -671,7 +685,6 @@ export class WeblinkPlayer {
 
     if (!this.#hasChunk(startIndex)) {
       if (this.#secondError) {
-        this.#setBuffering(false);
         this.pause();
         return;
       }
@@ -683,7 +696,6 @@ export class WeblinkPlayer {
       await this.#waitForChunk(startIndex);
       if (gen !== this.#playGen || !this.#playing) return;
       if (this.#secondError) {
-        this.#setBuffering(false);
         this.pause();
         return;
       }
@@ -918,6 +930,7 @@ export class WeblinkPlayer {
     this.#playing = false;
     this.#positionMs = this.#durationMs;
     this.#stopTimeTimer();
+    this.#setBuffering(false);
     this.#emit('timeupdate', { currentTimeMs: this.#durationMs, durationMs: this.#durationMs });
     this.#emit('ended', {});
   }

@@ -448,6 +448,75 @@ test('progressive playback continues after segment request and response failures
   }
 });
 
+test('Play recovers from an exhausted segment retry window on the same player', { timeout: 3000 }, async (t) => {
+  const key = webcrypto.getRandomValues(new Uint8Array(32));
+  const cryptoKey = await webcrypto.subtle.importKey('raw', key, 'AES-GCM', false, ['encrypt']);
+  const jobId = webcrypto.getRandomValues(new Uint8Array(16));
+  const salt = webcrypto.getRandomValues(new Uint8Array(8));
+  const first = await makeEncryptedPacket(cryptoKey, jobId, salt, 1, 0, 2, 0);
+  const segment0 = await makeEncryptedPacket(cryptoKey, jobId, salt, 2, 2, 2, 0);
+  const segment1 = await makeEncryptedPacket(cryptoKey, jobId, salt, 2, 4, 2, 6);
+  globalThis.AudioContext = createFakeAudioContextClass();
+
+  let online = false;
+  let segment1Attempts = 0;
+  const requests = [];
+  globalThis.fetch = async (url) => {
+    requests.push(url);
+    if (url.endsWith('/segments/1')) {
+      segment1Attempts++;
+      if (!online) throw new TypeError('Network connection lost');
+    }
+    const buf = url.endsWith('/first') ? first : url.endsWith('/segments/0') ? segment0 : segment1;
+    return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => buf };
+  };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  const player = new WeblinkPlayer({
+    firstUrl: 'https://example.test/first',
+    segmentUrlTemplate: 'https://example.test/segments/{index}',
+    key: Buffer.from(key).toString('base64url'),
+    durationMs: 30000,
+    chunkMs: 5000,
+    segmentMs: 10000
+  });
+  const errors = [];
+  player.on('error', (err) => errors.push(err));
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  try {
+    await player.load();
+    await player.seek(20000);
+    await player.play();
+    assert.equal(player.isBuffering, true);
+
+    for (const [i, delay] of [250, 500, 1000, 2000, 4000, 4000].entries()) {
+      t.mock.timers.tick(delay - 1);
+      await flush();
+      assert.equal(segment1Attempts, i + 1);
+      t.mock.timers.tick(1);
+      await flush();
+      assert.equal(segment1Attempts, i + 2);
+    }
+    assert.equal(errors.length, 1);
+    assert.equal(player.isPlaying, false);
+    assert.equal(player.currentTimeMs, 20000);
+
+    online = true;
+    const resumed = new Promise((resolve) => player.on('buffering', ({ buffering }) => {
+      if (!buffering) resolve();
+    }));
+    await player.play();
+    await resumed;
+    assert.equal(segment1Attempts, 8);
+    assert.equal(requests.filter((url) => !url.endsWith('/segments/1')).length, 2);
+    assert.equal(player.isPlaying, true);
+    assert.equal(player.isBuffering, false);
+    assert.equal(player.currentTimeMs, 20000);
+  } finally {
+    player.destroy();
+  }
+});
+
 for (const progressive of [true, false]) {
   test(`destroy aborts FIRST and stops ${progressive ? 'segment polling' : 'SECOND retries'}`, { timeout: 3000 }, async () => {
     globalThis.AudioContext = createFakeAudioContextClass();
