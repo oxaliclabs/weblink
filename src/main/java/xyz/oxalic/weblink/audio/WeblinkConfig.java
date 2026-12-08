@@ -10,6 +10,7 @@ import org.springframework.stereotype.Component;
 public final class WeblinkConfig {
     private final int firstMs;
     private final int chunkMs;
+    private final int segmentMs;
     private final int preRollPackets;
     private final long maxTrackMs;
     private final long jobTtlSeconds;
@@ -24,6 +25,7 @@ public final class WeblinkConfig {
     public WeblinkConfig(
         @Value("${plugins.weblink.first-ms:5000}") int firstMs,
         @Value("${plugins.weblink.chunk-ms:1000}") int chunkMs,
+        @Value("${plugins.weblink.segment-ms:15000}") int segmentMs,
         @Value("${plugins.weblink.pre-roll-packets:3}") int preRollPackets,
         @Value("${plugins.weblink.max-track-ms:3600000}") long maxTrackMs,
         @Value("${plugins.weblink.job-ttl-seconds:600}") long jobTtlSeconds,
@@ -37,6 +39,7 @@ public final class WeblinkConfig {
     ) {
         this.firstMs = firstMs;
         this.chunkMs = chunkMs;
+        this.segmentMs = segmentMs;
         this.preRollPackets = preRollPackets;
         this.maxTrackMs = maxTrackMs;
         this.jobTtlSeconds = jobTtlSeconds;
@@ -65,6 +68,10 @@ public final class WeblinkConfig {
 
     public int getChunkMs() {
         return chunkMs;
+    }
+
+    public int getSegmentMs() {
+        return segmentMs;
     }
 
     public int getPreRollPackets() {

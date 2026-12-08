@@ -106,6 +106,7 @@ public final class JobStore {
             track.getDuration(),
             firstMs,
             chunkMs,
+            config.getSegmentMs(),
             config.getPreRollPackets(),
             config.getJobTtlSeconds()
         );
@@ -134,8 +135,7 @@ public final class JobStore {
     boolean deleteJob(String jobId) {
         PrepareJob removed = jobs.remove(jobId);
         if (removed != null) {
-            removed.firstPacket = null;
-            removed.secondPacket = null;
+            removed.clearPackets();
             return true;
         }
         return false;
@@ -165,16 +165,22 @@ public final class JobStore {
             return;
         }
 
+        Instant activeCutoff = Instant.now().minusSeconds(30);
         List<PrepareJob> sorted = new ArrayList<>(jobs.values());
-        sorted.sort(Comparator.comparing(j -> j.createdAt));
+        // Evict already-downloaded or idle jobs first, protecting active/recently-accessed jobs
+        sorted.sort(
+            Comparator.comparing((PrepareJob j) -> !j.downloaded)
+                .thenComparing(j -> j.state != PrepareJob.State.DONE && j.state != PrepareJob.State.FAILED)
+                .thenComparing(j -> j.lastAccessedAt.isAfter(activeCutoff))
+                .thenComparing(j -> j.lastAccessedAt)
+        );
         for (PrepareJob job : sorted) {
             if (total <= maxBytes) {
                 break;
             }
             long bytes = job.getBytesStored();
             if (bytes > 0 && jobs.remove(job.jobId, job)) {
-                job.firstPacket = null;
-                job.secondPacket = null;
+                job.clearPackets();
                 total -= bytes;
             }
         }

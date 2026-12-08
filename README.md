@@ -6,9 +6,9 @@ Weblink is a Lavalink 4 plugin that prepares **encrypted, seekable audio packets
 
 1. Your backend generates a random 32-byte per-track key and calls `POST /v4/weblink/prepare` with the Lavalink `encodedTrack` and `X-Weblink-Key`.
 2. Weblink decodes/encodes the track into 48 kHz stereo Opus frames as fast as the source allows, groups them into 1-second chunks with 3 pre-roll packets (60 ms) for gapless joins, and encrypts each chunk independently with **AES-256-GCM**.
-3. Two `WLNK` packets are produced:
+3. Two `WLNK` delivery modes are produced:
    - **FIRST** (5 s by default): ready quickly so playback starts right away.
-   - **SECOND** (rest of the track): downloaded in parallel and sliced on the client so only the current/next chunk is decrypted in memory.
+   - **Progressive segments** (`15 s` by default via `/segments/{index}`): served as chunks finish encoding so long or slow-source tracks never stall waiting for the full track. (A monolithic **SECOND** packet is also available at `/second` for backwards compatibility and push mode.)
 4. Your backend hands the `firstUrl`, `secondUrl`, and (after your own auth/session check) the key to the browser player (`web/weblink-player.js`).
 
 See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the exact binary format and cryptography details.
@@ -46,6 +46,7 @@ plugins:
   weblink:
     first-ms: 5000           # Duration of FIRST packet in ms (must be a multiple of chunk-ms)
     chunk-ms: 1000           # Chunk size in ms (must be a multiple of 20)
+    segment-ms: 15000        # Progressive segment size in ms (must be a multiple of chunk-ms)
     pre-roll-packets: 3      # Opus pre-roll frames per chunk (3 = 60 ms)
     max-track-ms: 3600000    # Max track length (1 hour)
     job-ttl-seconds: 600     # Job lifetime after completion (10 minutes)
@@ -77,9 +78,10 @@ plugins:
 ### Browser-accessible packet endpoints (unguessable 128-bit `jobId`)
 
 - `GET /v4/weblink/packets/{jobId}/first`
-- `GET /v4/weblink/packets/{jobId}/second`
+- `GET /v4/weblink/packets/{jobId}/segments/{index}` (progressive 15 s segments as they encode)
+- `GET /v4/weblink/packets/{jobId}/second` (full-track remainder)
 
-Both return `Content-Type: application/vnd.weblink.packet` and support `Range` requests (`206 Partial Content`). If `SECOND` is still encoding after 60 s, it returns `202` with `Retry-After: 2`.
+All return `Content-Type: application/vnd.weblink.packet` and support `Range` requests (`206 Partial Content`). If a segment or `SECOND` is still encoding, it returns `202` with `Retry-After`.
 
 ---
 
@@ -98,7 +100,7 @@ Both return `Content-Type: application/vnd.weblink.packet` and support `Range` r
 >     allowed-origins: "http://127.0.0.1:3000"
 > ```
 >
-> **Example backend warning:** `examples/backend/server.mjs` has no user authentication (`TODO: your auth here` on `GET /api/session/:id/key`) and allows anyone who can reach `POST /api/session` to start encoding jobs. Add your own authentication before deploying it.
+> **Example backend authentication:** `examples/backend/server.mjs` protects both `/api/session` and `/api/session/:id/key` with `Authorization: Bearer <DEMO_AUTH_TOKEN>` (auto-generated and printed on startup if `DEMO_AUTH_TOKEN` is not set). For production, replace this with your app's user session/cookie check.
 
 Run the example backend:
 

@@ -13,6 +13,8 @@ import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import javax.crypto.spec.SecretKeySpec;
@@ -33,17 +35,23 @@ final class PrepareJob {
     final long durationMs;
     final int firstMs;
     final int chunkMs;
+    final int segmentMs;
     final int preRollPackets;
     final long jobTtlSeconds;
     final Instant createdAt;
 
     volatile Instant expiresAt;
+    volatile Instant lastAccessedAt;
+    volatile boolean downloaded;
     volatile State state = State.PREPARING;
     volatile String errorMessage;
     volatile int chunksDone;
     volatile byte[] firstPacket;
     volatile byte[] secondPacket;
     volatile String pushState = "NONE";
+
+    final CopyOnWriteArrayList<byte[]> segments = new CopyOnWriteArrayList<>();
+    final ConcurrentHashMap<Integer, CompletableFuture<byte[]>> segmentFutures = new ConcurrentHashMap<>();
 
     final CompletableFuture<Void> firstReadyFuture = new CompletableFuture<>();
     final CompletableFuture<Void> doneFuture = new CompletableFuture<>();
@@ -55,6 +63,7 @@ final class PrepareJob {
         long durationMs,
         int firstMs,
         int chunkMs,
+        int segmentMs,
         int preRollPackets,
         long jobTtlSeconds
     ) {
@@ -64,16 +73,37 @@ final class PrepareJob {
         this.durationMs = durationMs;
         this.firstMs = firstMs;
         this.chunkMs = chunkMs;
+        this.segmentMs = segmentMs;
         this.preRollPackets = preRollPackets;
         this.jobTtlSeconds = jobTtlSeconds;
         this.createdAt = Instant.now();
+        this.lastAccessedAt = this.createdAt;
         this.expiresAt = this.createdAt.plusSeconds(jobTtlSeconds);
+    }
+
+    void touch() {
+        this.lastAccessedAt = Instant.now();
+    }
+
+    void markDownloaded() {
+        this.downloaded = true;
+        touch();
     }
 
     long getBytesStored() {
         byte[] f = firstPacket;
         byte[] s = secondPacket;
-        return (f == null ? 0L : f.length) + (s == null ? 0L : s.length);
+        long sum = (f == null ? 0L : f.length) + (s == null ? 0L : s.length);
+        for (byte[] seg : segments) {
+            sum += seg.length;
+        }
+        return sum;
+    }
+
+    void clearPackets() {
+        firstPacket = null;
+        secondPacket = null;
+        segments.clear();
     }
 
     int getRemainingTtlSeconds() {
@@ -103,6 +133,30 @@ final class PrepareJob {
         }
     }
 
+    byte[] awaitSegment(int index, long timeoutMs) throws InterruptedException {
+        if (index < 0) return null;
+        if (index < segments.size()) {
+            return segments.get(index);
+        }
+        if (state == State.DONE || state == State.FAILED) {
+            return null;
+        }
+        CompletableFuture<byte[]> fut = segmentFutures.computeIfAbsent(index, k -> new CompletableFuture<>());
+        if (index < segments.size()) {
+            return segments.get(index);
+        }
+        if (state == State.DONE || state == State.FAILED) {
+            return null;
+        }
+        try {
+            return fut.get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            return null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     void run(AudioPlayerManager manager, AudioTrack track, byte[] rawKey) {
         AudioPlayer player = manager.createPlayer();
         try {
@@ -111,11 +165,13 @@ final class PrepareJob {
 
             int packetsPerChunk = chunkMs / 20;
             int firstChunkTarget = firstMs / chunkMs;
+            int chunksPerSegment = Math.max(1, segmentMs / chunkMs);
 
             List<byte[]> currentPackets = new ArrayList<>(packetsPerChunk);
             Deque<byte[]> prevTail = new ArrayDeque<>(Math.max(1, preRollPackets));
             List<PacketCodec.EncryptedChunk> firstChunks = new ArrayList<>(firstChunkTarget);
             List<PacketCodec.EncryptedChunk> secondChunks = new ArrayList<>();
+            List<PacketCodec.EncryptedChunk> currentSegChunks = new ArrayList<>(chunksPerSegment);
             int chunkIndex = 0;
 
             while (true) {
@@ -133,16 +189,16 @@ final class PrepareJob {
                 currentPackets.add(frame.getData());
                 if (currentPackets.size() == packetsPerChunk) {
                     chunkIndex = flushChunk(
-                        keySpec, chunkIndex, firstChunkTarget,
-                        prevTail, currentPackets, firstChunks, secondChunks
+                        keySpec, chunkIndex, firstChunkTarget, chunksPerSegment,
+                        prevTail, currentPackets, firstChunks, secondChunks, currentSegChunks
                     );
                 }
             }
 
             if (!currentPackets.isEmpty()) {
                 chunkIndex = flushChunk(
-                    keySpec, chunkIndex, firstChunkTarget,
-                    prevTail, currentPackets, firstChunks, secondChunks
+                    keySpec, chunkIndex, firstChunkTarget, chunksPerSegment,
+                    prevTail, currentPackets, firstChunks, secondChunks, currentSegChunks
                 );
             }
 
@@ -164,6 +220,24 @@ final class PrepareJob {
                 firstChunks.clear();
             }
 
+            if (!currentSegChunks.isEmpty()) {
+                int segIndex = segments.size();
+                int segFirstChunk = firstChunkTarget + segIndex * chunksPerSegment;
+                byte[] segPacket = PacketCodec.buildPacket(
+                    PacketCodec.TYPE_SECOND,
+                    jobIdBytes,
+                    salt,
+                    chunkMs,
+                    preRollPackets,
+                    segFirstChunk,
+                    chunkIndex,
+                    currentSegChunks
+                );
+                segments.add(segPacket);
+                currentSegChunks.clear();
+                segmentFutures.computeIfAbsent(segIndex, k -> new CompletableFuture<>()).complete(segPacket);
+            }
+
             secondPacket = PacketCodec.buildPacket(
                 PacketCodec.TYPE_SECOND,
                 jobIdBytes,
@@ -179,14 +253,21 @@ final class PrepareJob {
             Arrays.fill(rawKey, (byte) 0);
             expiresAt = Instant.now().plusSeconds(jobTtlSeconds);
             state = State.DONE;
+            for (var entry : segmentFutures.entrySet()) {
+                if (entry.getKey() >= segments.size()) {
+                    entry.getValue().complete(null);
+                }
+            }
             firstReadyFuture.complete(null);
             doneFuture.complete(null);
         } catch (Exception e) {
             state = State.FAILED;
             errorMessage = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-            firstPacket = null;
-            secondPacket = null;
+            clearPackets();
             expiresAt = Instant.now().plusSeconds(jobTtlSeconds);
+            for (var fut : segmentFutures.values()) {
+                fut.completeExceptionally(e);
+            }
             firstReadyFuture.completeExceptionally(e);
             doneFuture.completeExceptionally(e);
         } finally {
@@ -199,10 +280,12 @@ final class PrepareJob {
         SecretKeySpec keySpec,
         int chunkIndex,
         int firstChunkTarget,
+        int chunksPerSegment,
         Deque<byte[]> prevTail,
         List<byte[]> currentPackets,
         List<PacketCodec.EncryptedChunk> firstChunks,
-        List<PacketCodec.EncryptedChunk> secondChunks
+        List<PacketCodec.EncryptedChunk> secondChunks,
+        List<PacketCodec.EncryptedChunk> currentSegChunks
     ) throws Exception {
         List<byte[]> preRoll = chunkIndex == 0 || preRollPackets == 0
             ? List.of()
@@ -226,6 +309,24 @@ final class PrepareJob {
             firstChunks.add(encrypted);
         } else {
             secondChunks.add(encrypted);
+            currentSegChunks.add(encrypted);
+            if (currentSegChunks.size() == chunksPerSegment) {
+                int segIndex = segments.size();
+                int segFirstChunk = firstChunkTarget + segIndex * chunksPerSegment;
+                byte[] segPacket = PacketCodec.buildPacket(
+                    PacketCodec.TYPE_SECOND,
+                    jobIdBytes,
+                    salt,
+                    chunkMs,
+                    preRollPackets,
+                    segFirstChunk,
+                    0,
+                    currentSegChunks
+                );
+                segments.add(segPacket);
+                currentSegChunks.clear();
+                segmentFutures.computeIfAbsent(segIndex, k -> new CompletableFuture<>()).complete(segPacket);
+            }
         }
 
         chunkIndex++;

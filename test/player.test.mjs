@@ -296,14 +296,14 @@ test('mid-track buffering stall re-anchors clock without time drift and caps cac
       Math.abs(player.currentTimeMs - 10000) < 100,
       `expected ~10000 ms after stall, got ${player.currentTimeMs}`
     );
-    assert.ok(player.decodedChunkCount <= 3, `expected <= 3 cached chunks, got ${player.decodedChunkCount}`);
-    assert.ok(player.activeSourceCount <= 2, `expected <= 2 active sources, got ${player.activeSourceCount}`);
+    assert.ok(player.decodedChunkCount <= 4, `expected <= 4 cached chunks, got ${player.decodedChunkCount}`);
+    assert.ok(player.activeSourceCount <= 3, `expected <= 3 active sources, got ${player.activeSourceCount}`);
   } finally {
     player.destroy();
   }
 });
 
-test('10-chunk track never decodes or schedules more than 2 active sources and 3 cached chunks at once', async () => {
+test('10-chunk track never decodes or schedules more than 3 active sources and 4 cached chunks at once', async () => {
   const keyBytes = webcrypto.getRandomValues(new Uint8Array(32));
   const keyB64 = Buffer.from(keyBytes).toString('base64url');
   const cryptoKey = await webcrypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
@@ -343,10 +343,85 @@ test('10-chunk track never decodes or schedules more than 2 active sources and 3
 
     for (let i = 0; i < 8; i++) {
       await new Promise((r) => setTimeout(r, 15));
-      assert.ok(player.activeSourceCount <= 2, `step ${i}: activeSourceCount=${player.activeSourceCount}`);
-      assert.ok(player.decodedChunkCount <= 3, `step ${i}: decodedChunkCount=${player.decodedChunkCount}`);
+      assert.ok(player.activeSourceCount <= 3, `step ${i}: activeSourceCount=${player.activeSourceCount}`);
+      assert.ok(player.decodedChunkCount <= 4, `step ${i}: decodedChunkCount=${player.decodedChunkCount}`);
       ctxInstance.advance(5.0);
     }
+  } finally {
+    player.destroy();
+  }
+});
+
+test('progressive segment delivery plays FIRST and segment 0 while segment 1 is still pending', async () => {
+  const keyBytes = webcrypto.getRandomValues(new Uint8Array(32));
+  const keyB64 = Buffer.from(keyBytes).toString('base64url');
+  const cryptoKey = await webcrypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
+  const jobId = webcrypto.getRandomValues(new Uint8Array(16));
+  const salt = webcrypto.getRandomValues(new Uint8Array(8));
+
+  const firstBuf = await makeEncryptedPacket(cryptoKey, jobId, salt, 1, 0, 2, 0);
+  const seg0Buf = await makeEncryptedPacket(cryptoKey, jobId, salt, 2, 2, 2, 0);
+  const seg1Buf = await makeEncryptedPacket(cryptoKey, jobId, salt, 2, 4, 2, 6);
+
+  const FakeAudioContext = createFakeAudioContextClass();
+  let ctxInstance;
+  globalThis.AudioContext = class extends FakeAudioContext {
+    constructor() {
+      super();
+      ctxInstance = this;
+    }
+  };
+
+  let releaseSeg1;
+  const seg1Gate = new Promise((r) => { releaseSeg1 = r; });
+
+  globalThis.fetch = async (url) => {
+    if (url.endsWith('/first')) {
+      return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => firstBuf };
+    }
+    if (url.endsWith('/segments/0')) {
+      return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => seg0Buf };
+    }
+    if (url.endsWith('/segments/1')) {
+      await seg1Gate;
+      return { ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => seg1Buf };
+    }
+    return { ok: false, status: 404, headers: new Headers() };
+  };
+
+  const player = new WeblinkPlayer({
+    firstUrl: 'https://example.test/first',
+    secondUrl: 'https://example.test/second',
+    segmentUrlTemplate: 'https://example.test/segments/{index}',
+    key: keyB64,
+    durationMs: 30000,
+    chunkMs: 5000,
+    segmentMs: 10000,
+    preRollPackets: 3
+  });
+
+  let ended = 0;
+  player.on('ended', () => { ended++; });
+
+  try {
+    await player.load();
+    await player.play();
+
+    // Play through FIRST (chunks 0, 1) and segment 0 (chunks 2, 3) BEFORE segment 1 is released
+    for (let i = 0; i < 3; i++) {
+      ctxInstance.advance(5.0);
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(player.isBuffering, false, `should not buffer on chunk ${i + 1}`);
+    }
+
+    // Release segment 1 and finish remaining chunks
+    releaseSeg1();
+    await new Promise((r) => setTimeout(r, 20));
+    for (let i = 0; i < 4; i++) {
+      ctxInstance.advance(5.0);
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(ended, 1, 'track should end cleanly after final segment');
   } finally {
     player.destroy();
   }

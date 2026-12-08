@@ -57,6 +57,18 @@ public final class PacketFilter implements Filter {
                     }
                     return;
                 }
+                if (kind.startsWith("segments/")) {
+                    try {
+                        int segIndex = Integer.parseInt(kind.substring("segments/".length()));
+                        controller.getSegment(jobId, segIndex, request, response);
+                    } catch (NumberFormatException e) {
+                        response.sendError(400, "Invalid segment index");
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        response.sendError(503, "Interrupted");
+                    }
+                    return;
+                }
             }
         }
 

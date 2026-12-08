@@ -100,13 +100,13 @@ public final class RoundtripGen {
 
     private static void runPushSecurityChecks() throws Exception {
         WeblinkConfig disabledCfg = new WeblinkConfig(
-            10000, 5000, 3, 3600000, 600, 256, 4, "", "", "secret", "", -1
+            10000, 5000, 15000, 3, 3600000, 600, 256, 4, "", "", "secret", "", -1
         );
         PushClient disabledClient = new PushClient(disabledCfg);
         assertMsg(disabledClient.validateTargetUrl("https://example.com/hook"), "disabled");
 
         WeblinkConfig allowCfg = new WeblinkConfig(
-            10000, 5000, 3, 3600000, 600, 256, 4, "", "allowed.example.com", "mysecret", "", -1
+            10000, 5000, 15000, 3, 3600000, 600, 256, 4, "", "allowed.example.com", "mysecret", "", -1
         );
         PushClient client = new PushClient(allowCfg);
         assertMsg(client.validateTargetUrl("http://allowed.example.com/hook"), "HTTPS");

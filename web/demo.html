@@ -54,6 +54,10 @@
   <h1>Weblink v2 — Encrypted Audio Demo</h1>
   <div class="card">
     <div>
+      <label for="tokenInput">Backend Auth Token (printed in server console or DEMO_AUTH_TOKEN)</label>
+      <input id="tokenInput" type="text" placeholder="Paste backend Bearer token..." />
+    </div>
+    <div>
       <label for="trackInput">Encoded Lavalink Track (base64)</label>
       <input id="trackInput" type="text" placeholder="Paste base64 encodedTrack here..." />
     </div>
@@ -71,6 +75,7 @@
   <script type="module">
     import { WeblinkPlayer } from './weblink-player.js';
 
+    const tokenInput = document.getElementById('tokenInput');
     const trackInput = document.getElementById('trackInput');
     const loadBtn = document.getElementById('loadBtn');
     const playBtn = document.getElementById('playBtn');
@@ -90,7 +95,11 @@
 
     loadBtn.addEventListener('click', async () => {
       const track = trackInput.value.trim();
-      if (!track) return;
+      const token = tokenInput.value.trim();
+      if (!track || !token) {
+        statusEl.textContent = 'Enter both auth token and encodedTrack';
+        return;
+      }
 
       if (player) {
         player.destroy();
@@ -102,9 +111,10 @@
       statusEl.textContent = 'Preparing session...';
 
       try {
+        const authHeaders = { Authorization: `Bearer ${token}` };
         const sessionRes = await fetch('/api/session', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { ...authHeaders, 'Content-Type': 'application/json' },
           body: JSON.stringify({ track })
         });
         if (!sessionRes.ok) {
@@ -112,7 +122,9 @@
         }
         const session = await sessionRes.json();
 
-        const keyRes = await fetch(`/api/session/${encodeURIComponent(session.sessionId)}/key`);
+        const keyRes = await fetch(`/api/session/${encodeURIComponent(session.sessionId)}/key`, {
+          headers: authHeaders
+        });
         if (!keyRes.ok) {
           throw new Error(`Key fetch error (${keyRes.status})`);
         }
@@ -121,9 +133,11 @@
         player = new WeblinkPlayer({
           firstUrl: session.firstUrl,
           secondUrl: session.secondUrl,
+          segmentUrlTemplate: session.segmentUrlTemplate,
           key,
           durationMs: session.durationMs,
           chunkMs: session.chunkMs,
+          segmentMs: session.segmentMs,
           preRollPackets: session.preRollPackets
         });
 

@@ -10,6 +10,7 @@ const PORT = Number(process.env.PORT || 3000);
 const LAVALINK_URL = (process.env.LAVALINK_URL || 'http://127.0.0.1:2333').replace(/\/+$/, '');
 const LAVALINK_PASSWORD = process.env.LAVALINK_PASSWORD || 'youshallnotpass';
 const WEBLINK_PUBLIC_URL = (process.env.WEBLINK_PUBLIC_URL || LAVALINK_URL).replace(/\/+$/, '');
+const DEMO_AUTH_TOKEN = process.env.DEMO_AUTH_TOKEN || crypto.randomBytes(24).toString('base64url');
 const KEY_TTL_MS = 120_000;
 
 const app = express();
@@ -45,7 +46,19 @@ function rateLimit(maxRequests = 30, windowMs = 60_000) {
   };
 }
 
-app.post('/api/session', rateLimit(30, 60_000), async (req, res) => {
+function requireAuth(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  const a = Buffer.from(token);
+  const b = Buffer.from(DEMO_AUTH_TOKEN);
+  if (a.length === 0 || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    res.status(401).json({ error: 'Unauthorized: provide Authorization: Bearer <DEMO_AUTH_TOKEN>' });
+    return;
+  }
+  next();
+}
+
+app.post('/api/session', rateLimit(30, 60_000), requireAuth, async (req, res) => {
   const track = req.body?.track;
   if (typeof track !== 'string' || track.trim().length === 0) {
     res.status(400).json({ error: 'track is required' });
@@ -81,8 +94,12 @@ app.post('/api/session', rateLimit(30, 60_000), async (req, res) => {
       sessionId,
       firstUrl: new URL(data.firstUrl, WEBLINK_PUBLIC_URL).toString(),
       secondUrl: new URL(data.secondUrl, WEBLINK_PUBLIC_URL).toString(),
+      segmentUrlTemplate: data.segmentUrlTemplate
+        ? decodeURI(new URL(data.segmentUrlTemplate, WEBLINK_PUBLIC_URL).toString())
+        : null,
       durationMs: data.durationMs,
       chunkMs: data.chunkMs,
+      segmentMs: data.segmentMs,
       preRollPackets: data.preRollPackets
     });
   } catch (err) {
@@ -90,9 +107,7 @@ app.post('/api/session', rateLimit(30, 60_000), async (req, res) => {
   }
 });
 
-app.get('/api/session/:id/key', rateLimit(60, 60_000), (req, res) => {
-  // TODO: your auth here (verify the user's session/cookie/JWT before releasing the key)
-
+app.get('/api/session/:id/key', rateLimit(60, 60_000), requireAuth, (req, res) => {
   const entry = sessions.get(req.params.id);
   if (!entry || Date.now() > entry.expiresAt) {
     sessions.delete(req.params.id);
@@ -109,4 +124,7 @@ app.get('/api/session/:id/key', rateLimit(60, 60_000), (req, res) => {
 app.listen(PORT, () => {
   console.log(`Weblink example backend listening on http://127.0.0.1:${PORT}`);
   console.log(`Demo page: http://127.0.0.1:${PORT}/demo.html`);
+  if (!process.env.DEMO_AUTH_TOKEN) {
+    console.log(`Demo auth token (generated): ${DEMO_AUTH_TOKEN}`);
+  }
 });

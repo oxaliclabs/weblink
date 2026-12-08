@@ -124,9 +124,11 @@ public final class PrepareController {
         res.put("durationMs", job.durationMs);
         res.put("chunkMs", job.chunkMs);
         res.put("firstMs", job.firstMs);
+        res.put("segmentMs", job.segmentMs);
         res.put("preRollPackets", job.preRollPackets);
         res.put("firstUrl", "/v4/weblink/packets/" + job.jobId + "/first");
         res.put("secondUrl", "/v4/weblink/packets/" + job.jobId + "/second");
+        res.put("segmentUrlTemplate", "/v4/weblink/packets/" + job.jobId + "/segments/{index}");
         res.put("expiresAt", job.expiresAt.toString());
         return ResponseEntity.ok(res);
     }
@@ -156,6 +158,7 @@ public final class PrepareController {
             response.setStatus(202);
             return;
         }
+        job.touch();
         writePacketResponse(packet, job.getRemainingTtlSeconds(), request, response);
     }
 
@@ -171,6 +174,7 @@ public final class PrepareController {
             response.sendError(404, "Job not found");
             return;
         }
+        job.touch();
         if (job.state != PrepareJob.State.DONE && job.state != PrepareJob.State.FAILED) {
             job.awaitDone(SECOND_WAIT_MS);
         }
@@ -183,6 +187,41 @@ public final class PrepareController {
             response.setHeader("Retry-After", "2");
             response.setStatus(202);
             return;
+        }
+        job.markDownloaded();
+        writePacketResponse(packet, job.getRemainingTtlSeconds(), request, response);
+    }
+
+    @GetMapping("/v4/weblink/packets/{jobId}/segments/{index}")
+    public void getSegment(
+        @PathVariable("jobId") String jobId,
+        @PathVariable("index") int index,
+        HttpServletRequest request,
+        HttpServletResponse response
+    ) throws IOException, InterruptedException {
+        applyCors(request, response);
+        PrepareJob job = jobStore.getJob(jobId);
+        if (job == null || index < 0) {
+            response.sendError(404, "Job or segment not found");
+            return;
+        }
+        job.touch();
+        byte[] packet = job.awaitSegment(index, PREPARE_WAIT_MS);
+        if (job.state == PrepareJob.State.FAILED) {
+            response.sendError(502, "Job failed");
+            return;
+        }
+        if (packet == null) {
+            if (job.state == PrepareJob.State.DONE) {
+                response.sendError(404, "Segment out of range");
+                return;
+            }
+            response.setHeader("Retry-After", "1");
+            response.setStatus(202);
+            return;
+        }
+        if (job.state == PrepareJob.State.DONE && index == job.segments.size() - 1) {
+            job.markDownloaded();
         }
         writePacketResponse(packet, job.getRemainingTtlSeconds(), request, response);
     }

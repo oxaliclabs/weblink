@@ -165,20 +165,26 @@ function buildOggOpusFromPackets(preRoll, audio, preRollSamples) {
 export class WeblinkPlayer {
   #firstUrl;
   #secondUrl;
+  #segmentUrlTemplate;
   #rawKeyB64;
   #cryptoKey = null;
   #durationMs;
   #chunkMs;
+  #segmentMs;
   #preRollPackets;
 
   #firstPacket = null;
   #secondPacket = null;
   #secondPromise = null;
   #secondError = null;
+  #segmentPackets = new Map(); // segmentIndex -> parsedPacket
+  #segmentPromises = new Map(); // segmentIndex -> Promise<parsedPacket|null>
+  #segmentChunks = new Map(); // chunkIndex -> { packet, chunk }
+  #allSegmentsDone = false;
   #totalChunks = 0;
 
   #audioCtx = null;
-  #decodedCache = new Map(); // chunkIndex -> AudioBuffer (max 3: prev, current, next)
+  #decodedCache = new Map(); // chunkIndex -> AudioBuffer (max 4: prev, current, next1, next2)
   #decodingInFlight = new Map();
   #useWebCodecs = null;
 
@@ -195,12 +201,23 @@ export class WeblinkPlayer {
 
   #listeners = new Map();
 
-  constructor({ firstUrl, secondUrl, key, durationMs, chunkMs = 1000, preRollPackets = 3 }) {
+  constructor({
+    firstUrl,
+    secondUrl,
+    segmentUrlTemplate = null,
+    key,
+    durationMs,
+    chunkMs = 1000,
+    segmentMs = 15000,
+    preRollPackets = 3
+  }) {
     this.#firstUrl = firstUrl;
     this.#secondUrl = secondUrl;
+    this.#segmentUrlTemplate = segmentUrlTemplate;
     this.#rawKeyB64 = key;
     this.#durationMs = durationMs;
     this.#chunkMs = chunkMs;
+    this.#segmentMs = segmentMs;
     this.#preRollPackets = preRollPackets;
   }
 
@@ -276,21 +293,25 @@ export class WeblinkPlayer {
       this.#useWebCodecs = await this.#checkWebCodecsSupport();
     }
 
-    // Fetch FIRST and SECOND in parallel
+    // Fetch FIRST and either progressive segments or monolithic SECOND in parallel
     this.#secondError = null;
     const firstPromise = this.#fetchPacket(this.#firstUrl);
-    this.#secondPromise = this.#fetchPacket(this.#secondUrl)
-      .then((buf) => {
-        this.#secondPacket = parsePacket(buf);
-        if (this.#secondPacket.totalChunks > 0) {
-          this.#totalChunks = this.#secondPacket.totalChunks;
-        }
-        return this.#secondPacket;
-      })
-      .catch((err) => {
-        this.#secondError = err;
-        this.#emit('error', err);
-      });
+    if (this.#segmentUrlTemplate) {
+      this.#secondPromise = this.#fetchAllSegments();
+    } else {
+      this.#secondPromise = this.#fetchPacket(this.#secondUrl)
+        .then((buf) => {
+          this.#secondPacket = parsePacket(buf);
+          if (this.#secondPacket.totalChunks > 0) {
+            this.#totalChunks = this.#secondPacket.totalChunks;
+          }
+          return this.#secondPacket;
+        })
+        .catch((err) => {
+          this.#secondError = err;
+          this.#emit('error', err);
+        });
+    }
 
     const firstBuf = await firstPromise;
     this.#firstPacket = parsePacket(firstBuf);
@@ -343,6 +364,9 @@ export class WeblinkPlayer {
     this.#stopScheduledSources();
     this.#stopTimeTimer();
     this.#decodedCache.clear();
+    this.#segmentPackets.clear();
+    this.#segmentPromises.clear();
+    this.#segmentChunks.clear();
     this.#firstPacket = null;
     this.#secondPacket = null;
     if (this.#audioCtx) {
@@ -363,6 +387,87 @@ export class WeblinkPlayer {
     } catch {
       return false;
     }
+  }
+
+  async #fetchAllSegments() {
+    let index = 0;
+    while (!this.#allSegmentsDone && !this.#secondError) {
+      const pkt = await this.#ensureSegment(index);
+      if (!pkt) break;
+      index++;
+    }
+  }
+
+  #segmentIndexForChunk(chunkIndex) {
+    const firstCount = this.#firstPacket ? this.#firstPacket.chunkCount : 0;
+    if (chunkIndex < firstCount) return -1;
+    const chunksPerSeg = Math.max(1, Math.floor(this.#segmentMs / this.#chunkMs));
+    return Math.floor((chunkIndex - firstCount) / chunksPerSeg);
+  }
+
+  async #ensureSegment(segIndex) {
+    if (segIndex < 0) return null;
+    if (this.#segmentPackets.has(segIndex)) {
+      return this.#segmentPackets.get(segIndex);
+    }
+    if (this.#allSegmentsDone) return null;
+    if (this.#segmentPromises.has(segIndex)) {
+      return this.#segmentPromises.get(segIndex);
+    }
+
+    const url = this.#segmentUrlTemplate.replace('{index}', String(segIndex));
+    const p = (async () => {
+      try {
+        while (true) {
+          const resp = await fetch(url, { credentials: 'omit' });
+          if (resp.status === 202) {
+            const retryAfter = parseInt(resp.headers.get('Retry-After') || '1', 10);
+            await new Promise((r) => setTimeout(r, Math.max(1, retryAfter) * 1000));
+            continue;
+          }
+          if (resp.status === 404) {
+            this.#allSegmentsDone = true;
+            return null;
+          }
+          if (!resp.ok) {
+            throw new Error(`Segment fetch failed (${resp.status}) for ${url}`);
+          }
+          const buf = await resp.arrayBuffer();
+          const pkt = parsePacket(buf);
+          this.#segmentPackets.set(segIndex, pkt);
+          for (const [cIdx, chunk] of pkt.chunks.entries()) {
+            this.#segmentChunks.set(cIdx, { packet: pkt, chunk });
+          }
+          if (pkt.totalChunks > 0) {
+            this.#totalChunks = pkt.totalChunks;
+            this.#allSegmentsDone = true;
+          }
+          return pkt;
+        }
+      } catch (err) {
+        this.#secondError = err;
+        this.#emit('error', err);
+        return null;
+      } finally {
+        this.#segmentPromises.delete(segIndex);
+      }
+    })();
+
+    this.#segmentPromises.set(segIndex, p);
+    return p;
+  }
+
+  async #waitForChunk(chunkIndex) {
+    if (this.#hasChunk(chunkIndex)) return true;
+    if (this.#segmentUrlTemplate) {
+      const segIndex = this.#segmentIndexForChunk(chunkIndex);
+      if (segIndex >= 0) {
+        await this.#ensureSegment(segIndex);
+        return this.#hasChunk(chunkIndex);
+      }
+    }
+    await this.#secondPromise;
+    return this.#hasChunk(chunkIndex);
   }
 
   async #fetchPacket(url) {
@@ -392,14 +497,14 @@ export class WeblinkPlayer {
         this.pause();
         return;
       }
-      if (this.#secondPacket) {
+      if (this.#secondPacket || this.#allSegmentsDone) {
         this.#setBuffering(false);
         this.#handleEnded();
         return;
       }
       this.#positionMs = ms;
       this.#setBuffering(true);
-      await this.#secondPromise;
+      await this.#waitForChunk(chunkIndex);
       if (gen !== this.#playGen || !this.#playing) return;
       if (this.#secondError) {
         this.#setBuffering(false);
@@ -494,8 +599,8 @@ export class WeblinkPlayer {
       }
     };
 
-    // Pre-decode and schedule at most 1 chunk ahead while this one plays for gapless joins
-    if (this.#activeSources.size < 2 && this.#scheduledUntilChunk < chunkIndex + 1) {
+    // Pre-decode and schedule up to 2 chunks ahead while this one plays for gapless joins
+    if (this.#activeSources.size < 3 && this.#scheduledUntilChunk < chunkIndex + 1) {
       this.#pumpNextChunks(chunkIndex + 1, gen);
     }
   }
@@ -512,12 +617,12 @@ export class WeblinkPlayer {
         this.pause();
         return;
       }
-      if (this.#secondPacket) return; // truly at end
+      if (this.#secondPacket || this.#allSegmentsDone) return; // truly at end
       if (this.#activeSources.size === 0) {
         this.#positionMs = this.currentTimeMs;
         this.#setBuffering(true);
       }
-      await this.#secondPromise;
+      await this.#waitForChunk(startIndex);
       if (gen !== this.#playGen || !this.#playing) return;
       if (this.#secondError) {
         this.#setBuffering(false);
@@ -544,6 +649,7 @@ export class WeblinkPlayer {
 
   #hasChunk(chunkIndex) {
     if (this.#firstPacket?.chunks.has(chunkIndex)) return true;
+    if (this.#segmentChunks.has(chunkIndex)) return true;
     if (this.#secondPacket?.chunks.has(chunkIndex)) return true;
     return false;
   }
@@ -551,6 +657,9 @@ export class WeblinkPlayer {
   #findChunkEntry(chunkIndex) {
     if (this.#firstPacket?.chunks.has(chunkIndex)) {
       return { packet: this.#firstPacket, chunk: this.#firstPacket.chunks.get(chunkIndex) };
+    }
+    if (this.#segmentChunks.has(chunkIndex)) {
+      return this.#segmentChunks.get(chunkIndex);
     }
     if (this.#secondPacket?.chunks.has(chunkIndex)) {
       return { packet: this.#secondPacket, chunk: this.#secondPacket.chunks.get(chunkIndex) };
@@ -696,7 +805,7 @@ export class WeblinkPlayer {
 
   #evictDistantChunks(centerChunk) {
     for (const key of this.#decodedCache.keys()) {
-      if (key < centerChunk - 1 || key > centerChunk + 1) {
+      if (key < centerChunk - 1 || key > centerChunk + 2) {
         this.#decodedCache.delete(key);
       }
     }
