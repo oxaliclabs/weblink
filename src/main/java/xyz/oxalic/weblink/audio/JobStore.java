@@ -124,12 +124,17 @@ public final class JobStore {
     }
 
     PrepareJob getJob(String jobId) {
-        PrepareJob job = jobs.get(jobId);
-        if (job != null && Instant.now().isAfter(job.expiresAt)) {
-            jobs.remove(jobId, job);
-            return null;
-        }
-        return job;
+        return findJob(jobId, false);
+    }
+
+    PrepareJob accessJob(String jobId) {
+        return findJob(jobId, true);
+    }
+
+    private PrepareJob findJob(String jobId, boolean refresh) {
+        return jobs.computeIfPresent(jobId, (id, job) ->
+            job.isAvailable(Instant.now(), refresh) ? job : null
+        );
     }
 
     boolean deleteJob(String jobId) {
@@ -146,11 +151,8 @@ public final class JobStore {
     }
 
     private void cleanup() {
-        Instant now = Instant.now();
-        for (var entry : jobs.entrySet()) {
-            if (now.isAfter(entry.getValue().expiresAt)) {
-                jobs.remove(entry.getKey(), entry.getValue());
-            }
+        for (String jobId : jobs.keySet()) {
+            getJob(jobId);
         }
         enforceMemoryCap();
     }
@@ -167,11 +169,11 @@ public final class JobStore {
 
         Instant activeCutoff = Instant.now().minusSeconds(30);
         List<PrepareJob> sorted = new ArrayList<>(jobs.values());
-        // Evict already-downloaded or idle jobs first, protecting active/recently-accessed jobs
+        // Keep in-progress and recently accessed jobs ahead of idle completed jobs.
         sorted.sort(
-            Comparator.comparing((PrepareJob j) -> !j.downloaded)
-                .thenComparing(j -> j.state != PrepareJob.State.DONE && j.state != PrepareJob.State.FAILED)
+            Comparator.comparing(PrepareJob::isEncoding)
                 .thenComparing(j -> j.lastAccessedAt.isAfter(activeCutoff))
+                .thenComparing(j -> !j.downloaded)
                 .thenComparing(j -> j.lastAccessedAt)
         );
         for (PrepareJob job : sorted) {

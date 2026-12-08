@@ -30,7 +30,7 @@ public final class WeblinkConfig {
         @Value("${plugins.weblink.max-track-ms:3600000}") long maxTrackMs,
         @Value("${plugins.weblink.job-ttl-seconds:600}") long jobTtlSeconds,
         @Value("${plugins.weblink.max-stored-mb:256}") long maxStoredMb,
-        @Value("${plugins.weblink.max-jobs:4}") int maxJobs,
+        @Value("${plugins.weblink.max-jobs:0}") int maxJobs,
         @Value("${plugins.weblink.allowed-origins:}") String allowedOrigins,
         @Value("${plugins.weblink.push-allowlist:}") String pushAllowlist,
         @Value("${plugins.weblink.push-secret:}") String pushSecret,
@@ -42,9 +42,11 @@ public final class WeblinkConfig {
         this.segmentMs = segmentMs;
         this.preRollPackets = preRollPackets;
         this.maxTrackMs = maxTrackMs;
-        this.jobTtlSeconds = jobTtlSeconds;
+        this.jobTtlSeconds = Math.max(1, jobTtlSeconds);
         this.maxStoredBytes = Math.max(1L, maxStoredMb) * 1024L * 1024L;
-        this.maxJobs = Math.max(1, maxJobs);
+        this.maxJobs = maxJobs == 0
+            ? Math.clamp(Runtime.getRuntime().availableProcessors() - 1, 1, 16)
+            : Math.max(1, maxJobs);
         this.allowedOrigins = parseCsv(allowedOrigins);
         this.pushAllowlist = parseCsv(pushAllowlist);
         this.pushSecret = pushSecret == null ? "" : pushSecret;

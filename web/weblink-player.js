@@ -1,5 +1,12 @@
 const PACKET_RETRY_DELAYS_MS = [250, 500, 1000, 2000, 4000, 4000];
 
+export class WeblinkJobUnavailableError extends Error {
+  constructor(url) {
+    super(`Job expired or not found (404) for ${url}`);
+    this.name = 'WeblinkJobUnavailableError';
+  }
+}
+
 class PacketRetriesExhaustedError extends Error {
   constructor(cause) {
     super(cause?.message || 'Packet request failed', { cause });
@@ -548,7 +555,7 @@ export class WeblinkPlayer {
         const failedJob = status === 502 && resp.headers.get('X-Weblink-Job-Failed') === '1';
         resp.body?.cancel().catch(() => {});
         if (failedJob) throw new Error(`Job failed (502) for ${url}`);
-        if (segment && status === 404) throw new Error(`Job expired or not found (404) for ${url}`);
+        if (status === 404) throw new WeblinkJobUnavailableError(url);
         failure = new Error(`${segment ? 'Segment' : 'Packet'} fetch failed (${status}) for ${url}`);
         if (status !== 502 && status !== 503 && status !== 504) throw failure;
       }

@@ -49,9 +49,9 @@ plugins:
     segment-ms: 15000        # Progressive segment size in ms (must be a multiple of chunk-ms)
     pre-roll-packets: 3      # Opus pre-roll frames per chunk (3 = 60 ms)
     max-track-ms: 3600000    # Max track length (1 hour)
-    job-ttl-seconds: 600     # Job lifetime after completion (10 minutes)
+    job-ttl-seconds: 600     # Idle lifetime after completion or last packet access
     max-stored-mb: 256       # Global memory cap for stored packets
-    max-jobs: 4              # Max concurrent encoding jobs
+    max-jobs: 0              # Auto: available processors minus one, bounded to 1–16
     allowed-origins: ""      # Comma-separated CORS origins for packet GETs (empty = no CORS headers)
     push-allowlist: ""       # Comma-separated HTTPS hosts allowed for push mode (empty = disabled)
     push-secret: ""          # Optional HMAC-SHA256 secret for X-Weblink-Signature in push mode

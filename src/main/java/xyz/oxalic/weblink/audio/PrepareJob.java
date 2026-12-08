@@ -83,13 +83,24 @@ final class PrepareJob {
         this.expiresAt = this.createdAt.plusSeconds(jobTtlSeconds);
     }
 
-    void touch() {
-        this.lastAccessedAt = Instant.now();
+    boolean isEncoding() {
+        State current = state;
+        return current == State.PREPARING || current == State.FIRST_READY;
+    }
+
+    synchronized boolean isAvailable(Instant now, boolean refresh) {
+        if (!isEncoding() && !now.isBefore(expiresAt)) {
+            return false;
+        }
+        if (refresh && state != State.FAILED) {
+            lastAccessedAt = now;
+            expiresAt = now.plusSeconds(jobTtlSeconds);
+        }
+        return true;
     }
 
     void markDownloaded() {
         this.downloaded = true;
-        touch();
     }
 
     long getBytesStored() {
@@ -313,9 +324,9 @@ final class PrepareJob {
             firstReadyFuture.complete(null);
             doneFuture.complete(null);
         } catch (Exception e) {
-            state = State.FAILED;
             errorMessage = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
             expiresAt = Instant.now().plusSeconds(jobTtlSeconds);
+            state = State.FAILED;
             for (var fut : segmentFutures.values()) {
                 fut.completeExceptionally(e);
             }

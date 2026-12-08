@@ -124,6 +124,14 @@ public final class RoundtripGen {
         if (!java.util.Arrays.equals(expected, job.buildSecondPacket()) || job.getBytesStored() != storedBytes) {
             throw new AssertionError("On-demand SECOND must match the original format without adding stored bytes");
         }
+        var accessTime = job.createdAt.plusSeconds(59);
+        if (!job.isAvailable(accessTime, true) || !job.expiresAt.equals(accessTime.plusSeconds(60))) {
+            throw new AssertionError("A packet request must extend the idle lifetime");
+        }
+        if (!job.isAvailable(accessTime.plusSeconds(59), false)
+            || job.isAvailable(accessTime.plusSeconds(60), true)) {
+            throw new AssertionError("Status reads must not renew expired jobs");
+        }
     }
 
     private static void runPushSecurityChecks() throws Exception {

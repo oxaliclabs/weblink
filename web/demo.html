@@ -73,7 +73,7 @@
   </div>
 
   <script type="module">
-    import { WeblinkPlayer } from './weblink-player.js';
+    import { WeblinkJobUnavailableError, WeblinkPlayer } from './weblink-player.js';
 
     const tokenInput = document.getElementById('tokenInput');
     const trackInput = document.getElementById('trackInput');
@@ -84,6 +84,7 @@
     const statusEl = document.getElementById('status');
 
     let player = null;
+    let sessionRequest = null;
     let isSeeking = false;
 
     function fmt(ms) {
@@ -93,7 +94,7 @@
       return `${m}:${String(s).padStart(2, '0')}`;
     }
 
-    loadBtn.addEventListener('click', async () => {
+    loadBtn.addEventListener('click', () => {
       const track = trackInput.value.trim();
       const token = tokenInput.value.trim();
       if (!track || !token) {
@@ -101,19 +102,38 @@
         return;
       }
 
-      if (player) {
-        player.destroy();
-        player = null;
-      }
+      loadTrack(track, token);
+    });
+
+    async function loadTrack(track, token, { positionMs = 0, resume = false, canRenew = true } = {}) {
+      sessionRequest?.abort();
+      sessionRequest = new AbortController();
+      const { signal } = sessionRequest;
+      player?.destroy();
+      player = null;
 
       playBtn.disabled = true;
       seekBar.disabled = true;
-      statusEl.textContent = 'Preparing session...';
+      statusEl.textContent = canRenew ? 'Preparing session...' : 'Renewing expired session...';
+
+      function handleError(err) {
+        if (signal.aborted) return;
+        if (canRenew && err instanceof WeblinkJobUnavailableError) {
+          loadTrack(track, token, {
+            positionMs: player?.currentTimeMs ?? positionMs,
+            resume: player?.isPlaying || resume,
+            canRenew: false
+          });
+          return;
+        }
+        statusEl.textContent = `Error: ${err.message || err}`;
+      }
 
       try {
         const authHeaders = { Authorization: `Bearer ${token}` };
         const sessionRes = await fetch('/api/session', {
           method: 'POST',
+          signal,
           headers: { ...authHeaders, 'Content-Type': 'application/json' },
           body: JSON.stringify({ track })
         });
@@ -123,14 +143,16 @@
         const session = await sessionRes.json();
 
         const keyRes = await fetch(`/api/session/${encodeURIComponent(session.sessionId)}/key`, {
+          signal,
           headers: authHeaders
         });
         if (!keyRes.ok) {
           throw new Error(`Key fetch error (${keyRes.status})`);
         }
         const { key } = await keyRes.json();
+        signal.throwIfAborted();
 
-        player = new WeblinkPlayer({
+        const sessionPlayer = new WeblinkPlayer({
           firstUrl: session.firstUrl,
           secondUrl: session.secondUrl,
           segmentUrlTemplate: session.segmentUrlTemplate,
@@ -140,13 +162,15 @@
           segmentMs: session.segmentMs,
           preRollPackets: session.preRollPackets
         });
+        player = sessionPlayer;
 
         player.on('ready', () => {
           statusEl.textContent = 'Ready';
           playBtn.disabled = false;
           seekBar.disabled = false;
           seekBar.max = String(session.durationMs);
-          timeDisplay.textContent = `0:00 / ${fmt(session.durationMs)}`;
+          seekBar.value = String(positionMs);
+          timeDisplay.textContent = `${fmt(positionMs)} / ${fmt(session.durationMs)}`;
         });
 
         player.on('buffering', ({ buffering }) => {
@@ -166,16 +190,17 @@
           statusEl.textContent = 'Ended';
         });
 
-        player.on('error', (err) => {
-          statusEl.textContent = `Error: ${err.message || err}`;
-        });
+        player.on('error', handleError);
 
         statusEl.textContent = 'Loading FIRST packet...';
-        await player.load();
+        await sessionPlayer.load();
+        signal.throwIfAborted();
+        if (positionMs > 0) await sessionPlayer.seek(positionMs);
+        if (resume) await sessionPlayer.play();
       } catch (err) {
-        statusEl.textContent = `Error: ${err.message || err}`;
+        handleError(err);
       }
-    });
+    }
 
     playBtn.addEventListener('click', async () => {
       if (!player) return;

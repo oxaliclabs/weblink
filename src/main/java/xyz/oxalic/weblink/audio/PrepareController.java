@@ -108,7 +108,7 @@ public final class PrepareController {
         if (job == null) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                 .header("Retry-After", "2")
-                .body(Map.of("error", "Encoding capacity reached"));
+                .body(Map.of("error", "Encoding capacity reached", "code", "ENCODING_CAPACITY"));
         }
 
         if (!job.awaitFirstReady(PREPARE_WAIT_MS)) {
@@ -140,13 +140,17 @@ public final class PrepareController {
         HttpServletResponse response
     ) throws IOException, InterruptedException {
         applyCors(request, response);
-        PrepareJob job = jobStore.getJob(jobId);
+        PrepareJob job = jobStore.accessJob(jobId);
         if (job == null) {
             response.sendError(404, "Job not found");
             return;
         }
         if (job.firstPacket == null && job.state != PrepareJob.State.FAILED) {
             job.awaitFirstReady(PREPARE_WAIT_MS);
+        }
+        if (jobStore.accessJob(jobId) != job) {
+            response.sendError(404, "Job not found");
+            return;
         }
         if (job.state == PrepareJob.State.FAILED) {
             response.setHeader("X-Weblink-Job-Failed", "1");
@@ -159,7 +163,6 @@ public final class PrepareController {
             response.setStatus(202);
             return;
         }
-        job.touch();
         writePacketResponse(packet, job.getRemainingTtlSeconds(), request, response);
     }
 
@@ -170,12 +173,11 @@ public final class PrepareController {
         HttpServletResponse response
     ) throws IOException, InterruptedException {
         applyCors(request, response);
-        PrepareJob job = jobStore.getJob(jobId);
+        PrepareJob job = jobStore.accessJob(jobId);
         if (job == null) {
             response.sendError(404, "Job not found");
             return;
         }
-        job.touch();
         if (job.state != PrepareJob.State.DONE && job.state != PrepareJob.State.FAILED) {
             job.awaitDone(SECOND_WAIT_MS);
         }
@@ -185,7 +187,7 @@ public final class PrepareController {
             return;
         }
         byte[] packet = job.buildSecondPacket();
-        if (jobStore.getJob(jobId) != job) {
+        if (jobStore.accessJob(jobId) != job) {
             response.sendError(404, "Job not found");
             return;
         }
@@ -206,7 +208,7 @@ public final class PrepareController {
         HttpServletResponse response
     ) throws IOException, InterruptedException {
         applyCors(request, response);
-        PrepareJob job = jobStore.getJob(jobId);
+        PrepareJob job = jobStore.accessJob(jobId);
         if (job == null) {
             response.sendError(404, "Job not found");
             return;
@@ -215,13 +217,12 @@ public final class PrepareController {
             response.sendError(400, "Segment index must be nonnegative");
             return;
         }
-        job.touch();
         byte[] packet = job.awaitSegment(index, PREPARE_WAIT_MS);
         PrepareJob.State state = job.state;
         if (packet == null && state == PrepareJob.State.DONE) {
             packet = job.getSegment(index);
         }
-        if (jobStore.getJob(jobId) != job) {
+        if (jobStore.accessJob(jobId) != job) {
             response.sendError(404, "Job not found");
             return;
         }

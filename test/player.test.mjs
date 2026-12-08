@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
 import test from 'node:test';
-import { WeblinkPlayer } from '../web/weblink-player.js';
+import { WeblinkJobUnavailableError, WeblinkPlayer } from '../web/weblink-player.js';
 
 if (!globalThis.crypto) {
   globalThis.crypto = webcrypto;
@@ -697,7 +697,8 @@ test('404 on expired segment emits error and never emits ended', async () => {
   let ended = 0;
   let errors = 0;
   player.on('ended', () => { ended++; });
-  player.on('error', () => { errors++; });
+  let expiredError;
+  player.on('error', (err) => { errors++; expiredError = err; });
 
   try {
     await player.load();
@@ -709,6 +710,7 @@ test('404 on expired segment emits error and never emits ended', async () => {
     }
 
     assert.ok(errors >= 1, '404 expired job must emit error');
+    assert.ok(expiredError instanceof WeblinkJobUnavailableError);
     assert.equal(expiredRequests, 1);
     assert.equal(ended, 0, '404 expired job must NOT emit ended');
   } finally {

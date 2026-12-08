@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 
@@ -67,20 +68,33 @@ app.post('/api/session', rateLimit(30, 60_000), requireAuth, async (req, res) =>
 
   const keyB64 = crypto.randomBytes(32).toString('base64url');
   const sessionId = crypto.randomBytes(16).toString('base64url');
+  const request = new AbortController();
+  res.once('close', () => request.abort());
 
   try {
-    const prepRes = await fetch(`${LAVALINK_URL}/v4/weblink/prepare`, {
+    const prepareOptions = {
       method: 'POST',
+      signal: request.signal,
       headers: {
         Authorization: LAVALINK_PASSWORD,
         'X-Weblink-Key': keyB64,
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({ encodedTrack: track.trim() })
-    });
+    };
 
-    const data = await prepRes.json().catch(() => ({}));
+    let prepRes;
+    let data;
+    for (let attempt = 0; ; attempt++) {
+      prepRes = await fetch(`${LAVALINK_URL}/v4/weblink/prepare`, prepareOptions);
+      data = await prepRes.json().catch(() => ({}));
+      if (attempt === 2 || prepRes.status !== 503 || data.code !== 'ENCODING_CAPACITY') break;
+      const retryAfter = Number(prepRes.headers.get('Retry-After')) || 2;
+      await delay(Math.max(1, retryAfter) * 1000, undefined, { signal: request.signal });
+    }
     if (!prepRes.ok) {
+      const retryAfter = prepRes.headers.get('Retry-After');
+      if (prepRes.status === 503 && retryAfter) res.set('Retry-After', retryAfter);
       res.status(prepRes.status).json({ error: data.error || 'Weblink prepare failed' });
       return;
     }
@@ -103,7 +117,7 @@ app.post('/api/session', rateLimit(30, 60_000), requireAuth, async (req, res) =>
       preRollPackets: data.preRollPackets
     });
   } catch (err) {
-    res.status(502).json({ error: 'Failed to contact Lavalink' });
+    if (!request.signal.aborted) res.status(502).json({ error: 'Failed to contact Lavalink' });
   }
 });
 
