@@ -248,6 +248,10 @@ export class WeblinkPlayer {
     return this.#decodedCache.size;
   }
 
+  get activeSourceCount() {
+    return this.#activeSources.size;
+  }
+
   async load() {
     const keyBytes = b64UrlToBytes(this.#rawKeyB64);
     this.#rawKeyB64 = null;
@@ -490,8 +494,8 @@ export class WeblinkPlayer {
       }
     };
 
-    // Pre-decode and schedule the next chunk while this one is playing for gapless joins
-    if (this.#scheduledUntilChunk < chunkIndex + 1) {
+    // Pre-decode and schedule at most 1 chunk ahead while this one plays for gapless joins
+    if (this.#activeSources.size < 2 && this.#scheduledUntilChunk < chunkIndex + 1) {
       this.#pumpNextChunks(chunkIndex + 1, gen);
     }
   }

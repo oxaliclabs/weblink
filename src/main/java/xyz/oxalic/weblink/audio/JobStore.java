@@ -37,8 +37,14 @@ public final class JobStore {
     public JobStore(AudioPlayerManager manager, WeblinkConfig config) {
         this.manager = manager;
         this.config = config;
-        manager.getConfiguration().setResamplingQuality(AudioConfiguration.ResamplingQuality.HIGH);
-        manager.getConfiguration().setOpusEncodingQuality(10);
+        if (!config.getResamplingQuality().isEmpty()) {
+            manager.getConfiguration().setResamplingQuality(
+                AudioConfiguration.ResamplingQuality.valueOf(config.getResamplingQuality().toUpperCase())
+            );
+        }
+        if (config.getOpusEncodingQuality() >= 0 && config.getOpusEncodingQuality() <= 10) {
+            manager.getConfiguration().setOpusEncodingQuality(config.getOpusEncodingQuality());
+        }
         this.encodingSlots = new Semaphore(config.getMaxJobs());
         this.encoderExecutor = Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "weblink-encoder");

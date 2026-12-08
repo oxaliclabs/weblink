@@ -297,6 +297,56 @@ test('mid-track buffering stall re-anchors clock without time drift and caps cac
       `expected ~10000 ms after stall, got ${player.currentTimeMs}`
     );
     assert.ok(player.decodedChunkCount <= 3, `expected <= 3 cached chunks, got ${player.decodedChunkCount}`);
+    assert.ok(player.activeSourceCount <= 2, `expected <= 2 active sources, got ${player.activeSourceCount}`);
+  } finally {
+    player.destroy();
+  }
+});
+
+test('10-chunk track never decodes or schedules more than 2 active sources and 3 cached chunks at once', async () => {
+  const keyBytes = webcrypto.getRandomValues(new Uint8Array(32));
+  const keyB64 = Buffer.from(keyBytes).toString('base64url');
+  const cryptoKey = await webcrypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
+  const jobId = webcrypto.getRandomValues(new Uint8Array(16));
+  const salt = webcrypto.getRandomValues(new Uint8Array(8));
+
+  const firstBuf = await makeEncryptedPacket(cryptoKey, jobId, salt, 1, 0, 2, 0);
+  const secondBuf = await makeEncryptedPacket(cryptoKey, jobId, salt, 2, 2, 8, 10);
+
+  const FakeAudioContext = createFakeAudioContextClass();
+  let ctxInstance;
+  globalThis.AudioContext = class extends FakeAudioContext {
+    constructor() {
+      super();
+      ctxInstance = this;
+    }
+  };
+  globalThis.fetch = async (url) => ({
+    ok: true,
+    status: 200,
+    headers: new Headers(),
+    arrayBuffer: async () => (url.endsWith('/first') ? firstBuf : secondBuf)
+  });
+
+  const player = new WeblinkPlayer({
+    firstUrl: 'https://example.test/first',
+    secondUrl: 'https://example.test/second',
+    key: keyB64,
+    durationMs: 50000,
+    chunkMs: 5000,
+    preRollPackets: 3
+  });
+
+  try {
+    await player.load();
+    await player.play();
+
+    for (let i = 0; i < 8; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(player.activeSourceCount <= 2, `step ${i}: activeSourceCount=${player.activeSourceCount}`);
+      assert.ok(player.decodedChunkCount <= 3, `step ${i}: decodedChunkCount=${player.decodedChunkCount}`);
+      ctxInstance.advance(5.0);
+    }
   } finally {
     player.destroy();
   }

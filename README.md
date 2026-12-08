@@ -44,7 +44,7 @@ All settings are optional and work with zero configuration:
 ```yaml
 plugins:
   weblink:
-    first-ms: 1000           # Duration of FIRST packet in ms (must be a multiple of chunk-ms)
+    first-ms: 5000           # Duration of FIRST packet in ms (must be a multiple of chunk-ms)
     chunk-ms: 1000           # Chunk size in ms (must be a multiple of 20)
     pre-roll-packets: 3      # Opus pre-roll frames per chunk (3 = 60 ms)
     max-track-ms: 3600000    # Max track length (1 hour)
@@ -54,6 +54,8 @@ plugins:
     allowed-origins: ""      # Comma-separated CORS origins for packet GETs (empty = no CORS headers)
     push-allowlist: ""       # Comma-separated HTTPS hosts allowed for push mode (empty = disabled)
     push-secret: ""          # Optional HMAC-SHA256 secret for X-Weblink-Signature in push mode
+    resampling-quality: ""   # Optional: LOW, MEDIUM, or HIGH (empty = leave Lavalink default untouched)
+    opus-encoding-quality: -1 # Optional: 0..10 (-1 = leave Lavalink default untouched)
 ```
 
 ---

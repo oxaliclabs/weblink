@@ -18,9 +18,11 @@ public final class WeblinkConfig {
     private final List<String> allowedOrigins;
     private final List<String> pushAllowlist;
     private final String pushSecret;
+    private final String resamplingQuality;
+    private final int opusEncodingQuality;
 
     public WeblinkConfig(
-        @Value("${plugins.weblink.first-ms:1000}") int firstMs,
+        @Value("${plugins.weblink.first-ms:5000}") int firstMs,
         @Value("${plugins.weblink.chunk-ms:1000}") int chunkMs,
         @Value("${plugins.weblink.pre-roll-packets:3}") int preRollPackets,
         @Value("${plugins.weblink.max-track-ms:3600000}") long maxTrackMs,
@@ -29,7 +31,9 @@ public final class WeblinkConfig {
         @Value("${plugins.weblink.max-jobs:4}") int maxJobs,
         @Value("${plugins.weblink.allowed-origins:}") String allowedOrigins,
         @Value("${plugins.weblink.push-allowlist:}") String pushAllowlist,
-        @Value("${plugins.weblink.push-secret:}") String pushSecret
+        @Value("${plugins.weblink.push-secret:}") String pushSecret,
+        @Value("${plugins.weblink.resampling-quality:}") String resamplingQuality,
+        @Value("${plugins.weblink.opus-encoding-quality:-1}") int opusEncodingQuality
     ) {
         this.firstMs = firstMs;
         this.chunkMs = chunkMs;
@@ -41,6 +45,8 @@ public final class WeblinkConfig {
         this.allowedOrigins = parseCsv(allowedOrigins);
         this.pushAllowlist = parseCsv(pushAllowlist);
         this.pushSecret = pushSecret == null ? "" : pushSecret;
+        this.resamplingQuality = resamplingQuality == null ? "" : resamplingQuality.trim();
+        this.opusEncodingQuality = opusEncodingQuality;
     }
 
     private static List<String> parseCsv(String raw) {
@@ -91,5 +97,13 @@ public final class WeblinkConfig {
 
     public String getPushSecret() {
         return pushSecret;
+    }
+
+    public String getResamplingQuality() {
+        return resamplingQuality;
+    }
+
+    public int getOpusEncodingQuality() {
+        return opusEncodingQuality;
     }
 }
